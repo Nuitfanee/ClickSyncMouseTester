@@ -1,116 +1,120 @@
 <h1 align="center">ClickSync Mouse Tester</h1>
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <strong>Interactive charts for mouse performance analysis.</strong><br>
-  Explore trajectories, X/Y counts, velocity, and report timing. Compare mice and recordings, test report rates, match sensitivity, calibrate angles, and inspect buttons, wheels, and keys.
+  <strong>视频教程：</strong><a href="https://www.bilibili.com/video/BV1hGkvzgEWG">ClickSyncMouseTester v0.8.2 软件介绍与使用说明</a>
+</p>
+
+<p align="center">
+  <strong>以交互图表解析鼠标轨迹、位移、速度与报告时序。</strong><br>
+  支持双鼠标及历史数据对比，集成回报率测试、灵敏度匹配、角度校准，以及鼠标按键、滚轮与自定义键检测。
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-x64-0078D4?style=flat-square" alt="Windows x64">
-  <img src="https://img.shields.io/badge/Rust-rewrite-DEA584?style=flat-square" alt="Rust rewrite">
+  <img src="https://img.shields.io/badge/Rust-rewrite-DEA584?style=flat-square" alt="Rust 重写">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Nuitfanee/ClickSyncMouseTester/releases">Download</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#getting-started">Getting Started</a>
+  <a href="https://github.com/Nuitfanee/ClickSyncMouseTester/releases">下载</a> ·
+  <a href="#功能">功能</a> ·
+  <a href="#如何使用">如何使用</a>
 </p>
 
-A Windows mouse testing and analysis tool inspired by [MouseTester](https://github.com/microe1/MouseTester).
-**Fully rewritten in Rust starting with v0.8.0**, with a GPUI interface, Direct3D 11 charts, and Windows Raw Input capture.
+受到 [MouseTester](https://github.com/microe1/MouseTester) 启发的 Windows 鼠标测试与分析工具。
+**自 v0.8.0 起，已完成 Rust 重写**，使用 GPUI 构建界面、Direct3D 11 绘制图表，通过 Windows Raw Input 采集输入。
 
-![Mouse performance analysis: trajectory, report intervals, and X/Y counts](UI/UI5.png)
+![鼠标性能分析：轨迹、报告时间间隔与 X/Y 位移](UI/UI5.png)
 
-## Features
+## 功能
 
-| Feature | What you can do |
+| 功能 | 能做什么 |
 | --- | --- |
-| **Mouse performance charts** | Record trajectories, X/Y counts, velocity, report intervals, and frequency. Test one mouse or compare two, pan and zoom, and inspect statistics for a selected time range |
-| **Recording comparison** | Import and export full recordings as JSON, and overlay saved data for comparison |
-| **Report rate testing** | View the live motion report rate, peak tier, empty-packet ratio, and a 3-second history |
-| **Sensitivity matching** | Move two mice together to calculate the target mouse's recommended DPI and match the source mouse's translational sensitivity |
-| **Angle calibration** | Analyze natural horizontal swipes for mean correction angle, left/right difference, and stroke variation; copy the result |
-| **Button, wheel, and key detection** | Inspect press/release counts, double clicks, press intervals, and hold durations for five mouse buttons; test scrolling and a custom key |
-| **Interface** | Switch between English and Simplified Chinese, and between dark and light themes |
+| **鼠标性能图表** | 记录轨迹、X/Y 位移、速度、报告间隔与频率；支持单鼠标采集、双鼠标对比、图表平移缩放与选定时间范围统计 |
+| **记录对比** | 以 JSON 导入、导出完整记录，叠加历史数据进行对比 |
+| **回报率测试** | 查看实时运动报告率、峰值档位、空包率和最近 3 秒曲线 |
+| **灵敏度匹配** | 同步移动两只鼠标，计算目标鼠标的推荐 DPI，匹配原鼠标的平移灵敏度 |
+| **角度校准** | 分析自然横扫，给出平均补偿角、左右差和笔间波动，支持复制结果 |
+| **按键、滚轮与自定义键检测** | 查看五个鼠标按键的按下/抬起计数、双击、按压间隔和持续时间；支持滚轮及自定义键检测 |
+| **界面** | 支持英文、简体中文，以及深色、浅色主题 |
 
-## Screenshots
+## 界面预览
 
 <details open>
-<summary>View navigation, report rate testing, performance setup, angle calibration, and key detection</summary>
+<summary>展开查看导航、回报率、性能配置、角度校准与按键检测</summary>
 
-**Navigation**
+**导航**
 
-![Feature navigation](UI/UI1.png)
+![功能导航](UI/UI1.png)
 
-**Report rate: setup and results**
+**回报率：准备与测试结果**
 
-![Report rate test setup](UI/UI2.png)
-![Report rate test results](UI/UI3.png)
+![回报率测试准备](UI/UI2.png)
+![回报率测试结果](UI/UI3.png)
 
-**Performance setup**
+**性能测试配置**
 
-![Single-mouse and dual-mouse performance setup](UI/UI4.png)
+![单鼠标与双鼠标性能测试配置](UI/UI4.png)
 
-**Angle calibration**
+**角度校准**
 
-![Natural horizontal swipe angle calibration](UI/UI6.png)
+![自然横扫角度校准](UI/UI6.png)
 
-**Key detection**
+**按键检测**
 
-![Mouse button, wheel, and custom key detection](UI/UI7.png)
+![鼠标按键、滚轮与自定义键检测](UI/UI7.png)
 
 </details>
 
-## Getting Started
+## 如何使用
 
-### Launch
+### 启动
 
-Supports **Windows x64**. Once you have a **v0.8.0 or newer** `.exe` release, double-click it to launch. See [Releases](https://github.com/Nuitfanee/ClickSyncMouseTester/releases) for published builds, or run from source.
-Use the top-left menu to switch features and the top-right controls to change language and theme.
+支持 **Windows x64**。获取 **v0.8.0 或更高版本**的 `.exe` 发布包后，双击即可运行；发布包见 [Releases](https://github.com/Nuitfanee/ClickSyncMouseTester/releases)，也可从源码启动。
+进入功能页后，可通过左上角菜单切换功能，右上角切换语言与主题。
 
 <details>
-<summary>Run from source</summary>
+<summary>从源码运行</summary>
 
-Install rustup, the Visual Studio Build Tools C++ toolchain, and the Windows SDK. From the repository root, run:
+安装 rustup、Visual Studio Build Tools 的 C++ 工具链及 Windows SDK，在仓库根目录执行：
 
 ```pwsh
 cargo run --release -p clicksync-app --bin clicksync-app --locked
 ```
 
-The Rust toolchain is pinned in `rust-toolchain.toml`.
+Rust 版本由 `rust-toolchain.toml` 固定。
 
 </details>
 
-### Mouse Performance Charts
+### 鼠标性能图表
 
-1. Choose **Single mouse** or **Compare two mice**, select the devices, enter each mouse's actual DPI, and click **Open charts**.
-2. Click the empty trajectory canvas or press `S` to start recording. Press `S` to pause or resume; use the toolbar to end or reset.
-3. Drag to pan and scroll to zoom. Use **Explore metrics** for detailed charts and selected-range statistics, and **Import & export** to save full JSON recordings or add comparison data.
+1. 选择单鼠标或双鼠标模式，选择设备，填写各鼠标当前实际 DPI，打开图表。
+2. 点击空轨迹画布或按 `S` 开始记录；按 `S` 暂停/继续，通过工具栏结束或重置。
+3. 拖动平移、滚轮缩放；在指标菜单查看详情与范围统计，通过“数据导入与导出”保存完整 JSON 或添加对比数据。
 
-### Report Rate Testing
+### 回报率测试
 
-Select a mouse, click **Start test**, and keep moving it while watching the readout and history.
-Press `Esc` or right-click to pause, resume to collect more data, or choose **End & clear** to reset. This page measures motion reports with non-zero displacement.
+选择鼠标，点击开始测试，持续移动鼠标并观察读数与曲线。
+按 `Esc` 或右键暂停，点击继续追加测量；点击“结束并清空”重置测试。该页面测量非零位移的运动报告率。
 
-### Sensitivity Matching
+### 灵敏度匹配
 
-1. Bind the **source mouse** and **target mouse** by activating each binding control and moving the corresponding mouse. Enter the target mouse's current DPI.
-2. Proceed to measurement, press `S` or click start, and wait for the preparation prompt to finish. Hold the mice firmly side by side, facing the same direction, and move them together about **10 cm to the right**.
-3. The measurement ends automatically. Apply the recommended DPI to the target mouse. Avoid sliding the mice against each other or rotating the pair during measurement.
+1. 分别点击绑定并移动对应鼠标，绑定**被复制鼠标**和**目标鼠标**，填写目标鼠标当前 DPI。
+2. 进入测量，按 `S` 或点击开始，等待准备提示结束；将两只鼠标并排贴稳、朝向一致，一起向右移动约 **10 cm**。
+3. 测量自动结束后，将推荐 DPI 应用到目标鼠标。移动时避免两只鼠标相互滑动或整体转动。
 
-### Angle Calibration
+### 角度校准
 
-Set driver rotation to zero, disable angle snapping, and keep DPI fixed. Click the measurement area and make at least **30 valid strokes**, swiping naturally left and right with your usual grip.
-Inspect the mean correction angle, left/right difference, and stroke variation. Press `Esc` or right-click to pause; click to resume. Copy the angle, apply it using your driver's sign convention, then reset and measure again.
+将驱动旋转角设为零、关闭角度修正并固定 DPI。点击测量区域，使用日常握姿自然左右横扫，完成至少 **30 次有效笔画**。
+查看平均补偿角、左右差和笔间波动；按 `Esc` 或右键暂停，点击继续。复制角度后按驱动的正负方向设置，重置并复测。
 
-### Button, Wheel, and Key Detection
+### 按键、滚轮与自定义键检测
 
-Keep the window in the foreground, then press mouse buttons or scroll the wheel to view statistics.
-Click **Choose key** and press the key you want to test. Adjust mouse and custom-key double-click thresholds independently; use **Reset statistics** to start counting again.
+保持窗口前台，点击鼠标按键或滚动滚轮即可查看统计。
+点击“选择按键”后按下要检测的键；可分别调整鼠标与自定义键的双击阈值，点击“清空统计”重新计数。
 
-## License
+## 开源协议
 
-Licensed under the [MIT License](LICENSE). Third-party dependencies and fonts retain their respective licenses.
+本项目采用 [MIT License](LICENSE)。第三方依赖及字体遵循各自的许可证。
