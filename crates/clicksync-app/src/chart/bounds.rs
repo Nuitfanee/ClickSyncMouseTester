@@ -10,19 +10,37 @@ pub struct BoundsWork {
     pub reused_blocks: usize,
 }
 
+#[derive(Clone)]
 struct CachedBlock {
     // Keeping the Arc prevents pointer reuse while this cache entry is alive.
     block: Arc<PreparedBlock>,
     bounds: [f64; 4],
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct BoundsCache {
     origin: Option<Point>,
     blocks: HashMap<usize, CachedBlock>,
 }
 
 impl BoundsCache {
+    /// Prepare one immutable block while its producer is already yielding.
+    /// Keep the same subtract/convert/add order as the full-scene calculation.
+    pub(super) fn prepare_block(&mut self, origin: Point, block: &Arc<PreparedBlock>,
+        previous: Option<&Self>) -> Result<(), String> {
+        if self.origin != Some(origin) {
+            self.blocks.clear();
+            self.origin = Some(origin);
+        }
+        let pointer = Arc::as_ptr(block) as usize;
+        let bounds = previous.filter(|p| p.origin == Some(origin))
+            .and_then(|p| p.blocks.get(&pointer)).map(|cached| cached.bounds)
+            .unwrap_or_else(|| block_bounds(origin, block));
+        self.blocks.try_reserve(1).map_err(|e| e.to_string())?;
+        self.blocks.insert(pointer, CachedBlock { block: block.clone(), bounds });
+        Ok(())
+    }
+
     pub(super) fn measure(
         &mut self,
         scene: &PreparedScene,
@@ -50,19 +68,7 @@ impl BoundsCache {
                 work.reused_blocks += 1;
                 cached
             } else {
-                // Preserve the original subtract/convert/add order. Caching local
-                // extrema and shifting them afterwards can change rounded bounds.
-                let x = block.origin.x.relative_to(origin.x);
-                let y = block.origin.y.relative_to(origin.y);
-                let mut bounds = [0.0_f64; 4];
-                for instance in &*block.instances {
-                    for p in [instance.a, instance.b] {
-                        bounds[0] = bounds[0].min(x + p[0] as f64);
-                        bounds[1] = bounds[1].max(x + p[0] as f64);
-                        bounds[2] = bounds[2].min(y + p[1] as f64);
-                        bounds[3] = bounds[3].max(y + p[1] as f64);
-                    }
-                }
+                let bounds = block_bounds(origin, block);
                 work.scanned_instances += block.instances.len();
                 CachedBlock {
                     block: block.clone(),
@@ -78,6 +84,21 @@ impl BoundsCache {
         self.blocks = current; // retain only blocks in the current scene
         Ok((origin, result, work))
     }
+}
+
+fn block_bounds(origin: Point, block: &PreparedBlock) -> [f64; 4] {
+    let x = block.origin.x.relative_to(origin.x);
+    let y = block.origin.y.relative_to(origin.y);
+    let mut bounds = [0.0_f64; 4];
+    for instance in &*block.instances {
+        for p in [instance.a, instance.b] {
+            bounds[0] = bounds[0].min(x + p[0] as f64);
+            bounds[1] = bounds[1].max(x + p[0] as f64);
+            bounds[2] = bounds[2].min(y + p[1] as f64);
+            bounds[3] = bounds[3].max(y + p[1] as f64);
+        }
+    }
+    bounds
 }
 
 #[derive(Clone, Copy, Debug)]

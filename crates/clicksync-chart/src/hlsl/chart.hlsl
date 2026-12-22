@@ -7,6 +7,7 @@ cbuffer Transform : register(b0) {
     float4 color;
     float4 clip_rect;
     float4 reserved;
+    float4 auxiliary;
 };
 
 struct Instance {
@@ -20,6 +21,7 @@ struct Pixel {
     nointerpolation float2 a : A;
     nointerpolation float2 b : B;
     nointerpolation uint kind : KIND;
+    nointerpolation float density : DENSITY;
 };
 
 Pixel chart_vs(Instance item, uint vertex : SV_VertexID) {
@@ -29,17 +31,18 @@ Pixel chart_vs(Instance item, uint vertex : SV_VertexID) {
     };
     Pixel output;
     output.a = item.a * scale + offset;
-    output.b = item.b * scale + offset;
+    output.b = item.kind == 5 ? output.a : item.b * scale + offset;
     output.kind = item.kind;
+    output.density = item.kind == 5 ? item.b.x : 1;
     if (reserved.x == 1 && item.kind == 2) {
-        // Separate histogram bins in screen space without changing their data edges.
-        float gap = min(abs(output.b.x - output.a.x) * 0.18, 10.0);
+        // A hairline keeps neighboring bins legible without breaking up the distribution.
+        float gap = min(abs(output.b.x - output.a.x) * 0.14, 1.5);
         output.a.x += gap * 0.5;
         output.b.x -= gap * 0.5;
     }
     float2 minimum = min(output.a, output.b);
     float2 maximum = max(output.a, output.b);
-    float margin = item.kind == 0 ? radius + 1 : half_width + 1;
+    float margin = (item.kind == 0 || item.kind == 5) ? radius + 1 : half_width + 1;
     if (item.kind != 2) {
         minimum -= margin;
         maximum += margin;
@@ -71,14 +74,16 @@ float4 chart_ps(Pixel item) : SV_Target {
         float length_squared = dot(delta, delta);
         float t = length_squared > 0 ? saturate(dot(location - item.a, delta) / length_squared) : 0;
         float distance = length(location - (item.a + t * delta));
-        float width = item.kind == 0 ? radius : half_width;
+        float width = (item.kind == 0 || item.kind == 5) ? radius : half_width;
+        if (reserved.x == 1 && (item.kind == 3 || item.kind == 4)) width *= 0.85;
         if (reserved.x == 1 && item.kind == 3) width *= 0.7;
         coverage = saturate(width + 0.5 - distance);
     }
     // GPUI consumes premultiplied BGRA8 layers.
     float4 ink = color;
-    if (reserved.x == 1 && item.kind == 3) ink = float4(reserved.yzw, 0.16);
-    if (reserved.x == 1 && item.kind == 4) ink = float4(reserved.yzw, 0.58);
+    if (reserved.x == 1 && item.kind == 3) ink = float4(reserved.yzw, auxiliary.x);
+    if (reserved.x == 1 && item.kind == 4) ink = float4(reserved.yzw, 0.40);
     float alpha = ink.a * coverage;
+    if (item.kind == 5) alpha = 1 - pow(1 - alpha, item.density);
     return float4(ink.rgb * alpha, alpha);
 }

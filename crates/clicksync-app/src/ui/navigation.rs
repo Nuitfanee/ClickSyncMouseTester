@@ -1,7 +1,8 @@
 //! Original curtain, item choreography, device brands and spring interaction.
 use super::*;
-use gpui::{Div, Stateful};
 use std::{collections::BTreeMap, sync::OnceLock, time::Instant};
+
+mod reveal;
 
 type TextKey = (&'static str, &'static str, u32, u32, u32);
 type TextCache = Rc<RefCell<BTreeMap<TextKey, gpui::ShapedLine>>>;
@@ -15,6 +16,10 @@ pub(super) const MENU_ITEM_HEIGHT: f32 = 144.0;
 pub(super) const MENU_TITLE_SCALE: f32 = MENU_TITLE_SIZE / 80.0;
 const HEADER_HEIGHT: f32 = 112.0;
 const HEADER_TEXT_SIZE: f32 = 16.0;
+const CLOSE_BUTTON_SIZE: f32 = 76.0;
+const CLOSE_LINE_LENGTH: f32 = 60.0;
+const CLOSE_LINE_WIDTH: f32 = 3.0;
+const CLOSE_ENTER_DELAY: f64 = 0.4;
 const META_TEXT_SIZE: f32 = 14.0;
 const META_HEIGHT: f32 = 20.0;
 const TITLE_HEIGHT: f32 = 82.0;
@@ -27,6 +32,15 @@ fn entry_progress(elapsed: f64, index: usize) -> f32 {
         ((elapsed - stagger(index, 5, 0.4, 0.3)) / ITEM_SECONDS).clamp(0.0, 1.0),
         [0.1, 0.8, 0.2, 1.0],
     ) as f32
+}
+
+fn close_symbol_progress(elapsed: f64) -> f32 {
+    let progress = ((elapsed - CLOSE_ENTER_DELAY) / ITEM_SECONDS).clamp(0.0, 1.0);
+    if progress == 0.0 || progress == 1.0 {
+        progress as f32
+    } else {
+        bezier(progress, [0.1, 0.8, 0.2, 1.0]) as f32
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -743,7 +757,7 @@ pub(super) fn menu<T: 'static>(
     geometry: Geometry,
     dispatch: fn(&mut T, Action, &mut Window, &mut Context<T>),
     cx: &mut Context<T>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let palette = design::Palette::for_theme(settings.dark);
     let Geometry {
         width,
@@ -766,10 +780,12 @@ pub(super) fn menu<T: 'static>(
     let text_x = content_x + MENU_TEXT_INSET;
     let text_width = (width - text_x - 48.0).max(1.0);
     let mut body = div()
-        .relative()
+        // The curtain is a viewport overlay, not part of the host's text/flex flow.
+        .absolute()
+        .left_0()
+        .top_0()
         .w(px(width))
         .h(px(height))
-        .bg(rgb(palette.curtain))
         .font(design::ui_font())
         .text_color(rgb(0x000000))
         .child(
@@ -825,10 +841,16 @@ pub(super) fn menu<T: 'static>(
                 .child(
                     div()
                         .id("navigation-github")
-                        .size(px(22.0))
+                        .size(px(28.0))
                         .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(design::radius(design::RADIUS_COMPACT))
                         .cursor_pointer()
                         .window_control_area(gpui::WindowControlArea::Client)
+                        .hover(move |style| style.bg(rgb(palette.selected)))
+                        .active(|style| style.opacity(0.78))
                         .on_click(cx.listener(move |owner, _, window, cx| {
                             if ready {
                                 dispatch(owner, Action::Github, window, cx);
@@ -838,7 +860,7 @@ pub(super) fn menu<T: 'static>(
                         .child(
                             gpui::svg()
                                 .path("brand/github.svg")
-                                .size(px(22.0))
+                                .size(px(18.0))
                                 .text_color(rgb(0x000000)),
                         ),
                 )
@@ -897,21 +919,19 @@ pub(super) fn menu<T: 'static>(
         );
     }
     header = header.child(utilities);
-    let symbol = bezier(
-        (motion.intro_elapsed / CURTAIN_SECONDS).min(1.0),
-        [0.1, 0.8, 0.2, 1.0],
-    ) as f32;
+    let symbol = close_symbol_progress(motion.intro_elapsed);
     body = body.child(header).child(
         div()
             .id("navigation-close")
             .absolute()
-            .left(px(guide / 2.0 - 24.0))
-            .top(px((top - 48.0) / 2.0))
-            .w(px(48.0))
-            .h(px(48.0))
+            .left(px((guide - CLOSE_BUTTON_SIZE) / 2.0))
+            .top(px((top - CLOSE_BUTTON_SIZE) / 2.0))
+            .size(px(CLOSE_BUTTON_SIZE))
             .cursor_pointer()
             .window_control_area(gpui::WindowControlArea::Client)
-            .active(|style| style.opacity(0.7))
+            .text_color(rgb(0x000000))
+            .hover(move |style| style.bg(rgb(0x000000)).text_color(rgb(palette.curtain)))
+            .active(move |style| style.bg(rgb(0x000000)).text_color(rgb(palette.curtain)))
             .on_click(cx.listener(move |owner, _, window, cx| {
                 if ready {
                     dispatch(owner, Action::Close, window, cx);
@@ -922,20 +942,30 @@ pub(super) fn menu<T: 'static>(
                 canvas(
                     move |bounds, _, _| bounds,
                     move |bounds, _, window, _| {
+                        if symbol == 0.0 {
+                            return;
+                        }
                         let center = bounds.center();
-                        let half = 16.0;
-                        for slope in [-1.0, 1.0] {
+                        let half = CLOSE_LINE_LENGTH / (2.0 * std::f32::consts::SQRT_2);
+                        let ink = window.text_style().color;
+                        // Match the legacy ScaleX origins: left/top and right/top.
+                        for direction in [-1.0, 1.0] {
                             let start =
-                                gpui::point(center.x - px(half), center.y - px(half * slope));
+                                gpui::point(center.x + px(half * direction), center.y - px(half));
                             let end = gpui::point(
-                                start.x + px(2.0 * half * symbol),
-                                start.y + px(2.0 * half * slope * symbol),
+                                start.x - px(2.0 * half * direction * symbol),
+                                start.y + px(2.0 * half * symbol),
                             );
-                            let mut path = gpui::PathBuilder::stroke(px(1.7));
+                            let mut path =
+                                gpui::PathBuilder::default().with_style(gpui::PathStyle::Stroke(
+                                    gpui::StrokeOptions::default()
+                                        .with_line_width(CLOSE_LINE_WIDTH)
+                                        .with_line_cap(gpui::LineCap::Round),
+                                ));
                             path.move_to(start);
                             path.line_to(end);
                             if let Ok(path) = path.build() {
-                                window.paint_path(path, rgb(0x000000));
+                                window.paint_path(path, ink);
                             }
                         }
                     },
@@ -954,18 +984,15 @@ pub(super) fn menu<T: 'static>(
     for (index, page) in Page::ALL.into_iter().enumerate() {
         let entered = entry_progress(motion.intro_elapsed, index);
         let highlighted = motion.entry_highlighted(index);
-        let ink = if page == current || motion.closing_page == Some(page) {
+        let selected = page == current || motion.closing_page == Some(page);
+        let ink = if highlighted {
+            palette.curtain
+        } else if selected {
             0xffffff
-        } else if highlighted {
-            palette.curtain
         } else {
             0x000000
         };
-        let meta_ink = if highlighted {
-            palette.curtain
-        } else {
-            0x000000
-        };
+        let meta_ink = ink;
         let mut entry = div()
             .id(("navigation-entry", index))
             .relative()
@@ -1140,13 +1167,13 @@ pub(super) fn menu<T: 'static>(
                 .text_color(rgb(palette.brand)),
         );
     }
-    div()
+    let content = div()
         .id("navigation-curtain")
         .absolute()
         .top_0()
         .left_0()
         .w_full()
-        .h(px(height * motion.coverage as f32))
+        .h(px(height))
         .overflow_hidden()
         .occlude()
         .on_mouse_down(
@@ -1159,7 +1186,8 @@ pub(super) fn menu<T: 'static>(
         )
         .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(body)
-        .child(brand)
+        .child(brand);
+    reveal::Curtain::new(content, motion.coverage, palette.curtain)
 }
 
 #[cfg(test)]

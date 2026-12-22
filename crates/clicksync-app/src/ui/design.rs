@@ -22,7 +22,7 @@ pub(crate) fn ui_font() -> gpui::Font {
     .clone()
 }
 
-pub(super) fn tabular_display_font() -> gpui::Font {
+pub(crate) fn tabular_display_font() -> gpui::Font {
     static FONT: std::sync::OnceLock<gpui::Font> = std::sync::OnceLock::new();
     FONT.get_or_init(|| gpui::Font {
         features: gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])),
@@ -50,6 +50,21 @@ const WINDOW_ICONS: [(&str, &[u8]); 4] = [
     ),
 ];
 
+const CONTROL_ICONS: [(&str, &[u8]); 3] = [
+    (
+        "icons/chevron-down.svg",
+        include_bytes!("../../../../assets/icons/chevron-down.svg"),
+    ),
+    (
+        "icons/menu.svg",
+        include_bytes!("../../../../assets/icons/menu.svg"),
+    ),
+    (
+        "icons/question-circle.svg",
+        include_bytes!("../../../../assets/icons/question-circle.svg"),
+    ),
+];
+
 pub(super) fn window_icon(label: &str) -> gpui::Svg {
     gpui::svg().size(px(16.0)).path(match label {
         "−" => "icons/window-minimize.svg",
@@ -59,6 +74,32 @@ pub(super) fn window_icon(label: &str) -> gpui::Svg {
     })
 }
 
+pub(super) fn chevron(open: bool, palette: Palette) -> gpui::Svg {
+    gpui::svg()
+        .path("icons/chevron-down.svg")
+        .size(px(14.0))
+        .text_color(rgb(palette.muted))
+        .with_transformation(gpui::Transformation::rotate(gpui::radians(if open {
+            std::f32::consts::PI
+        } else {
+            0.0
+        })))
+}
+
+// GPUI currently exposes circular corner radii rather than Apple's continuous
+// UICornerCurve. Keep the visual language Apple-like through a small,
+// concentric scale: controls stay compact, while outer surfaces get a softer
+// radius and their inner items step down with the inset.
+pub(crate) const RADIUS_COMPACT: f32 = 8.0;
+pub(crate) const RADIUS_CONTROL: f32 = 10.0;
+pub(crate) const RADIUS_SURFACE: f32 = 16.0;
+pub(crate) const RADIUS_SEGMENTED: f32 = 14.0;
+pub(crate) const RADIUS_TINY: f32 = 3.0;
+
+pub(crate) fn radius(value: f32) -> gpui::Pixels {
+    px(value)
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Palette {
     pub background: u32,
@@ -66,11 +107,14 @@ pub struct Palette {
     pub text: u32,
     pub muted: u32,
     pub hairline: u32,
+    pub chart_line: u32,
+    pub mark: u32,
     pub accent: u32,
     pub accent_hover: u32,
     pub accent_text: u32,
     pub hover: u32,
     pub selected: u32,
+    pub control_selected: u32,
     pub curtain: u32,
     pub brand: u32,
 }
@@ -84,11 +128,14 @@ impl Palette {
                 text: 0xffffff,
                 muted: 0x96969e,
                 hairline: 0x1e1e20,
+                chart_line: 0x8c8c8c,
+                mark: 0x5ee4da,
                 accent: 0xb62fff,
                 accent_hover: 0xc34bff,
                 accent_text: 0x050505,
                 hover: 0x101010,
                 selected: 0x211a4d,
+                control_selected: 0x242426,
                 curtain: 0x6a21a7,
                 brand: 0x2a0047,
             }
@@ -99,11 +146,14 @@ impl Palette {
                 text: 0x13151a,
                 muted: 0x6e7580,
                 hairline: 0xe3e6ea,
+                chart_line: 0x5e646e,
+                mark: 0x007572,
                 accent: 0x5c35ff,
                 accent_hover: 0x704dff,
                 accent_text: 0xffffff,
                 hover: 0xedf1f5,
                 selected: 0xeee9ff,
+                control_selected: 0xe6e9ee,
                 curtain: 0x1e3a89,
                 brand: 0x050b2e,
             }
@@ -255,7 +305,7 @@ pub fn button(
         .justify_center()
         .flex_shrink_0()
         .min_h(px(36.0))
-        .rounded(px(8.0))
+        .rounded(radius(RADIUS_CONTROL))
         .px(px(16.0))
         .py(px(8.0))
         .text_size(px(if primary {
@@ -275,16 +325,8 @@ pub fn button(
             FontWeight::NORMAL
         })
         .border_1()
-        .border_color(rgb(if primary {
-            palette.accent
-        } else {
-            palette.hairline
-        }))
-        .bg(rgb(if primary {
-            palette.accent
-        } else {
-            palette.background
-        }))
+        .border_color(gpui::transparent_black())
+        .when(primary, |button| button.bg(rgb(palette.accent)))
         .text_color(rgb(if primary {
             palette.accent_text
         } else {
@@ -292,6 +334,7 @@ pub fn button(
         }))
         .when(enabled, |button| {
             button
+                .focusable()
                 .cursor_pointer()
                 .hover(move |style| {
                     style.bg(rgb(if primary {
@@ -301,13 +344,18 @@ pub fn button(
                     }))
                 })
                 .active(move |style| {
-                    style
-                        .bg(rgb(if primary {
-                            palette.accent
-                        } else {
-                            palette.selected
-                        }))
-                        .opacity(0.86)
+                    style.bg(rgb(if primary {
+                        palette.accent
+                    } else {
+                        palette.control_selected
+                    }))
+                })
+                .focus_visible(move |style| {
+                    style.border_color(rgb(if primary {
+                        palette.accent_text
+                    } else {
+                        palette.accent
+                    }))
                 })
         })
         .when(!enabled, |button| button.opacity(0.4))
@@ -318,7 +366,11 @@ pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(
-            if let Some((_, bytes)) = WINDOW_ICONS.iter().find(|(name, _)| *name == path) {
+            if let Some((_, bytes)) = WINDOW_ICONS
+                .iter()
+                .chain(CONTROL_ICONS.iter())
+                .find(|(name, _)| *name == path)
+            {
                 Some(Cow::Borrowed(*bytes))
             } else if path == "brand/mouse-guide.svg" {
                 Some(Cow::Borrowed(include_bytes!(
@@ -350,6 +402,7 @@ impl AssetSource for Assets {
         } else if path == "icons" {
             WINDOW_ICONS
                 .iter()
+                .chain(CONTROL_ICONS.iter())
                 .map(|(name, _)| (*name).into())
                 .collect()
         } else {

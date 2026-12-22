@@ -12,13 +12,29 @@ pub enum PlotKind {
     Histogram,
 }
 
+/// Horizontal data-space edges of one device's bar within a shared bin.
+pub fn histogram_bar_bounds(
+    bin: crate::analysis::histogram::HistogramBin,
+    dataset: usize,
+    datasets: usize,
+) -> [f64; 2] {
+    if datasets <= 1 {
+        return [bin.minimum, bin.maximum];
+    }
+    let width = bin.maximum - bin.minimum;
+    let inset = width * 0.08;
+    let slot = (width - 2.0 * inset) / datasets as f64;
+    [dataset, dataset + 1].map(|i| bin.minimum + inset + i as f64 * slot)
+}
+
 /// Rust/HLSL layout is independent of the authoritative event layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Instance {
     pub a: [f32; 2],
     pub b: [f32; 2],
-    /// 0 = disk, 1 = round-capped segment (including stems), 2 = rectangle.
+    /// 0=disk, 1=segment, 2=rectangle, 3=stem, 4=connector,
+    /// 5=display-only density disk (a=real position, b.x=represented count).
     pub kind: u32,
 }
 
@@ -61,6 +77,40 @@ pub struct PreparedBlock {
     pub instances: PreparedInstances,
 }
 
+impl PreparedBlock {
+    /// Prepare one immutable exact block. Callers can yield between blocks;
+    /// the complete-scene API below continues to return only complete scenes.
+    pub fn from_geometry(
+        block: &crate::GeometryBlock,
+        state: &ChartState,
+        kind: PlotKind,
+        previous: Option<&Arc<Self>>,
+    ) -> Result<Arc<Self>, GpuError> {
+        if kind == PlotKind::Histogram { return Err(GpuError::InvalidScene); }
+        let version = state.data_version.ok_or(GpuError::InvalidScene)?;
+        let key = BlockKey { dataset: version.dataset.0, generation: version.generation,
+            parameters: state.parameter_version, kind: kind as u32, id: block.id };
+        if let Some(old) = previous && old.key == key
+            && old.content_version == block.content_version && old.origin == block.origin {
+            return Ok(old.clone());
+        }
+        let local = |point: Point| [point.x.relative_to(block.origin.x) as f32,
+            point.y.relative_to(block.origin.y) as f32];
+        let instances = PreparedInstances::try_build(block.samples.len(),
+            block.allocation.as_ref().map(|lease| lease.budget()), |instances| match kind {
+                PlotKind::Points | PlotKind::Trajectory => instances.extend(block.samples.iter().map(|s| {
+                    let p = local(s.point); Instance::point(p[0], p[1])
+                })),
+                PlotKind::Lines => instances.extend(block.segments().map(|(a,b)| Instance::line(local(a.point), local(b.point)))),
+                PlotKind::Stems => instances.extend(block.samples.iter().map(|s| {
+                    let p = local(s.point); Instance::stem([p[0], -block.origin.y.value() as f32], p)
+                })),
+                PlotKind::Histogram => unreachable!(),
+            })?;
+        Ok(Arc::new(Self { key, content_version: block.content_version, origin: block.origin, instances }))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedScene {
     pub state: ChartState,
@@ -72,19 +122,19 @@ impl PreparedScene {
         metric: crate::Metric,
         spec: crate::HistogramSpec,
         datasets: &[(crate::ChartState, Vec<Arc<crate::GeometryBlock>>)],
-    ) -> Result<Vec<(Self, Vec<crate::analysis::histogram::HistogramBin>)>, GpuError> {
-        use crate::analysis::histogram::{Histogram, resolve_layout};
-        let values: Vec<_> = datasets
-            .iter()
-            .flat_map(|(_, blocks)| blocks)
-            .flat_map(|b| &b.samples)
-            .map(|s| metric.histogram_value(s.point.y.value()))
-            .collect();
+    ) -> Result<Vec<(Self, crate::analysis::histogram::HistogramData)>, GpuError> {
+        use crate::analysis::histogram::{Histogram, HistogramData, adaptive, resolve_layout};
+        let groups = || datasets.iter().map(|(_, blocks)| {
+            blocks.iter().flat_map(|block| &block.samples)
+                .map(|sample| metric.histogram_value(sample.point.y.value()))
+        });
         let layout = match spec.policy {
             crate::HistogramPolicy::Fixed(layout) => Some(layout),
             crate::HistogramPolicy::Automatic => {
+                let values: Vec<_> = groups().flatten().collect();
                 resolve_layout(&values, matches!(metric, crate::Metric::Count(_)))
             }
+            crate::HistogramPolicy::Adaptive => adaptive::layout(metric, groups()),
         };
         datasets
             .iter()
@@ -95,38 +145,25 @@ impl PreparedScene {
                     blocks: Vec::new(),
                 };
                 let Some(layout) = layout else {
-                    return Ok((scene, Vec::new()));
+                    return Ok((scene, HistogramData::default()));
                 };
-                let bins = Histogram::from_values(
+                let data = Histogram::from_spec(
                     blocks
                         .iter()
                         .flat_map(|b| &b.samples)
                         .map(|s| metric.histogram_value(s.point.y.value())),
                     layout,
-                    spec.scale,
+                    spec,
                 )
                 .map_err(|_| GpuError::InvalidScene)?
-                .bins();
-                let group_scale = if datasets.len() > 1 {
-                    0.82 / datasets.len() as f64
-                } else {
-                    1.0
-                };
-                let offset = if datasets.len() > 1 {
-                    (index as f64 + 0.5) * layout.width / datasets.len() as f64
-                        - layout.width / 2.0
-                        - group_scale * layout.width / 2.0
-                } else {
-                    0.0
-                };
-                let instances = bins
+                .data();
+                let instances = data.bins
                     .iter()
                     .map(|bin| {
-                        let center = (bin.minimum + bin.maximum) / 2.0 + offset;
-                        let half = (bin.maximum - bin.minimum) * group_scale / 2.0;
+                        let [left, right] = histogram_bar_bounds(*bin, index, datasets.len());
                         Instance::bar(
-                            [(center - half - layout.minimum) as f32, 0.0],
-                            [(center + half - layout.minimum) as f32, bin.value as f32],
+                            [(left - layout.minimum) as f32, 0.0],
+                            [(right - layout.minimum) as f32, bin.value as f32],
                         )
                     })
                     .collect::<Vec<_>>();
@@ -147,7 +184,7 @@ impl PreparedScene {
                     instances: instances.into(),
                 }));
                 scene.validate()?;
-                Ok((scene, bins))
+                Ok((scene, data))
             })
             .collect()
     }
@@ -199,49 +236,8 @@ impl PreparedScene {
             }
         } else {
             for block in engine.geometry().blocks() {
-                if let Some(old) = previous.and_then(|scene| scene.blocks.get(block.id))
-                    && old.key == key(block.id)
-                    && old.content_version == block.content_version
-                    && old.origin == block.origin
-                {
-                    blocks.push(old.clone());
-                    continue;
-                }
-                let local = |point: Point| {
-                    [
-                        point.x.relative_to(block.origin.x) as f32,
-                        point.y.relative_to(block.origin.y) as f32,
-                    ]
-                };
-                let instances = match kind {
-                    PlotKind::Points | PlotKind::Trajectory => block
-                        .samples
-                        .iter()
-                        .map(|s| {
-                            let p = local(s.point);
-                            Instance::point(p[0], p[1])
-                        })
-                        .collect::<Vec<_>>(),
-                    PlotKind::Lines => block
-                        .segments()
-                        .map(|(a, b)| Instance::line(local(a.point), local(b.point)))
-                        .collect(),
-                    PlotKind::Stems => block
-                        .samples
-                        .iter()
-                        .map(|s| {
-                            let p = local(s.point);
-                            Instance::stem([p[0], -block.origin.y.value() as f32], p)
-                        })
-                        .collect(),
-                    PlotKind::Histogram => unreachable!(),
-                };
-                blocks.push(Arc::new(PreparedBlock {
-                    key: key(block.id),
-                    content_version: block.content_version,
-                    origin: block.origin,
-                    instances: instances.into(),
-                }));
+                blocks.push(PreparedBlock::from_geometry(block, &state, kind,
+                    previous.and_then(|scene| scene.blocks.get(block.id)))?);
             }
         }
         let scene = Self { state, blocks };
@@ -289,6 +285,8 @@ pub struct RenderSpec {
     pub height: u32,
     pub clip: [u32; 4],
     pub color: [f32; 4],
+    /// Theme-aware auxiliary ink, used only by workspace style 1.
+    pub auxiliary_color: [f32; 3],
     pub radius: f32,
     pub line_width: f32,
     pub style_version: u64,
@@ -305,6 +303,7 @@ impl RenderSpec {
             height,
             clip: [0, 0, width, height],
             color: [0.05, 0.4, 0.9, 1.0],
+            auxiliary_color: [0.55, 0.55, 0.58],
             radius: 3.0,
             line_width: 2.0,
             style_version: 0,
@@ -339,6 +338,7 @@ impl RenderSpec {
             || self
                 .color
                 .iter()
+                .chain(self.auxiliary_color.iter())
                 .any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
             || !self.radius.is_finite()
             || self.radius <= 0.0
@@ -381,6 +381,9 @@ impl Default for ResourceLimits {
 
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct ResourceReport {
+    pub resident_misses: u64,
+    pub resident_evictions: u64,
+    pub resident_revisions: u64,
     pub resident_bytes: usize,
     pub resident_blocks: usize,
     pub upload_bytes: usize,
@@ -413,18 +416,27 @@ pub enum GpuError {
     WrongThread,
     WrongDevice,
     Device(String),
+    Budget(String),
 }
 
 impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Budget(message) => write!(f, "chart budget: {message}"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for GpuError {}
 
 impl From<crate::ChartError> for GpuError {
-    fn from(_: crate::ChartError) -> Self {
-        Self::InvalidScene
+    fn from(error: crate::ChartError) -> Self {
+        match error {
+            crate::ChartError::BudgetExceeded | crate::ChartError::AllocationFailed => {
+                Self::Budget(error.to_string())
+            }
+            _ => Self::InvalidScene,
+        }
     }
 }
 
@@ -437,4 +449,27 @@ pub struct LayerVersion {
     pub parameter_version: u64,
     pub finished: bool,
     pub spec: RenderSpec,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_groups_are_centered_and_stay_inside_their_class() {
+        let bin = crate::analysis::histogram::HistogramBin {
+            minimum: -0.5, maximum: 0.5, count: 4, value: 25.0,
+        };
+        assert_eq!(histogram_bar_bounds(bin, 0, 1), [-0.5, 0.5]);
+        for devices in [2, 3] {
+            let mut last = bin.minimum;
+            for i in 0..devices {
+                let [left, right] = histogram_bar_bounds(bin, i, devices);
+                assert!(last <= left && left < right && right < bin.maximum);
+                let mirrored = histogram_bar_bounds(bin, devices - 1 - i, devices);
+                assert!((left + mirrored[1]).abs() < 1e-12);
+                last = right;
+            }
+        }
+    }
 }

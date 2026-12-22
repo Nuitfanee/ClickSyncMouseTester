@@ -69,6 +69,131 @@ impl CaptureRuntime {
         self.shared.clone()
     }
 
+    pub fn polling_reader(&self) -> crate::polling::Reader {
+        crate::polling::Reader(self.shared.clone())
+    }
+
+    pub fn polling_command(
+        &mut self,
+        command: crate::polling::Command,
+        ticket: u64,
+    ) -> io::Result<crate::polling::Ack> {
+        use crate::polling::Command;
+        self.validate_polling_command(&command, ticket)?;
+        let replay = if let Command::Start { source, .. } = &command {
+            crate::worker::ReplayConfig::from_source(source)?
+        } else {
+            None
+        };
+        let ack = self.source.command_with_permit(
+            crate::platform::InputCommand::Polling { command, ticket },
+            replay,
+            Some(ticket),
+        );
+        crate::worker::report_priority_warning(&self.shared);
+        let ack = ack?;
+        Ok(crate::polling::Ack {
+            generation: ack.generation,
+            ticks: ack.ticks,
+            frequency: ack.frequency,
+        })
+    }
+
+    /// Read-only admission lets the serial driver reject a start before sealing the old mode.
+    pub fn validate_polling_command(
+        &self,
+        command: &crate::polling::Command,
+        ticket: u64,
+    ) -> io::Result<()> {
+        use crate::polling::{Command, Phase};
+        if matches!(command, Command::Start { .. } | Command::Resume)
+            && !self.shared.permit.allows(ticket)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "polling permission expired",
+            ));
+        }
+        if let Command::Reset { generation } = command {
+            if *generation <= self.shared.generation.load(Ordering::Acquire)
+                || self
+                    .shared
+                    .polling
+                    .status()
+                    .is_some_and(|s| *generation <= s.generation)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "polling reset requires a newer generation than both capture modes",
+                ));
+            }
+        }
+        if let Command::Start {
+            generation,
+            source,
+            device,
+        } = command
+        {
+            if *generation <= self.shared.generation.load(Ordering::Acquire) {
+                return Err(io::Error::other(
+                    "polling start requires a generation newer than record capture",
+                ));
+            }
+            if !self.source.accepts(source) {
+                return Err(io::Error::other(
+                    "polling source does not match the active input service",
+                ));
+            }
+            let directory = crate::worker::device_directory(&self.devices)?;
+            if !clicksync_core::devices::DeviceCatalog::new(&directory)
+                .accepts_selection(&[*device])
+            {
+                return Err(io::Error::other(
+                    "polling requires one connected eligible mouse",
+                ));
+            }
+            crate::worker::ReplayConfig::from_source(source)?;
+            if self
+                .shared
+                .polling
+                .status()
+                .is_some_and(|s| *generation <= s.generation || s.phase == Phase::Collecting)
+            {
+                return Err(io::Error::other(
+                    "polling start requires a new inactive session",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Admission for switching from a count session to a fresh record session.
+    pub fn validate_record_mode_start(&self, command: &ControlCommand) -> io::Result<()> {
+        let ControlCommand::Start {
+            generation,
+            device_keys,
+            source,
+            start_fresh,
+        } = command
+        else {
+            unreachable!()
+        };
+        let current = self.shared.polling.status().expect("count mode transition");
+        if !start_fresh || *generation <= current.generation || !self.source.accepts(source) {
+            return Err(io::Error::other(
+                "record mode switch requires a fresh generation and matching source",
+            ));
+        }
+        let directory = crate::worker::device_directory(&self.devices)?;
+        if !clicksync_core::devices::DeviceCatalog::new(&directory).accepts_selection(device_keys) {
+            return Err(io::Error::other(
+                "Start requires available, distinct physical mouse devices",
+            ));
+        }
+        crate::worker::ReplayConfig::from_source(source)?;
+        Ok(())
+    }
+
     pub fn command(&mut self, command: ControlCommand, permit: u64) -> io::Result<CaptureAck> {
         if matches!(
             command,
@@ -120,6 +245,11 @@ impl CaptureRuntime {
         request: crate::observation::MotionRequest,
         permit: u64,
     ) -> io::Result<CaptureAck> {
+        if self.shared.polling.status().is_some() {
+            return Err(io::Error::other(
+                "reset count capture before motion observation",
+            ));
+        }
         if !self.shared.permit.allows(permit) || !self.shared.motion.is_current(request.id) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

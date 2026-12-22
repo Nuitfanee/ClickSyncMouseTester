@@ -225,7 +225,7 @@ pub(super) fn ingest_local(
     let mut preparation = None;
     let mut fault_stop_generation = None;
     let mut retry_at: Option<Instant> = None;
-    let mut last_prefix = Instant::now();
+    let mut next_prefix = None;
     let mut armed_motion: Option<PendingMotion> = None;
     let mut motion_seal: Option<CaptureAck> = None;
     let mut selected_motion: Option<u64> = None;
@@ -426,7 +426,7 @@ pub(super) fn ingest_local(
         let publish_due = retry_at.is_none_or(|deadline| Instant::now() >= deadline);
         if publish_due
             && let Err(error) =
-                owner.publish_latest_prefix(&state, &publication.all, &mut last_prefix)
+                owner.publish_latest_prefix(&state, &publication.all, &mut next_prefix)
         {
             owner.fault(&state, error);
             owner.revoke_stale_publications(&state, &publication);
@@ -456,7 +456,7 @@ pub(super) fn ingest_local(
     shared.wake.disarm();
     if !owner.sessions.is_empty() {
         let _ = owner.publish_snapshot(&publication.first);
-        let _ = owner.publish_latest_prefix(&state, &publication.all, &mut last_prefix);
+        let _ = owner.publish_latest_prefix(&state, &publication.all, &mut next_prefix);
     }
 }
 

@@ -1,14 +1,16 @@
 pub mod delivery;
 pub mod observation;
 pub mod platform;
+pub mod polling;
 pub mod runtime;
+pub mod thread_priority;
 pub mod watermark;
 pub mod worker;
 
 pub use clicksync_core::protocol::CapturedRecord;
 use std::sync::{
     OnceLock,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -89,6 +91,9 @@ impl Default for ActivePermit {
 
 #[derive(Default)]
 pub struct CaptureShared {
+    // One-shot OS error, written only on priority transition failure; not a report counter.
+    pub(crate) priority_warning: AtomicU32,
+    pub polling: polling::Publication,
     pub watermark: watermark::Watermark,
     pub active: AtomicBool,
     pub generation: AtomicU64,

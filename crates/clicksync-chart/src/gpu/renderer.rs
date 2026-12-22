@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Point, hlsl};
+use crate::hlsl;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -87,6 +87,17 @@ struct LayerTarget {
     view: ID3D11RenderTargetView,
     width: u32,
     height: u32,
+    _bytes: layer_budget::LayerLease,
+}
+
+#[cfg(feature = "resource-probe")]
+impl Drop for LayerTarget {
+    fn drop(&mut self) {
+        activity::observe(|value| {
+            value.layer_releases += 1;
+            value.layer_bytes -= self.width as usize * self.height as usize * 4;
+        });
+    }
 }
 
 /// Keep this lease alive while a compositor uses the texture. A retained lease
@@ -120,7 +131,9 @@ struct UploadSlot {
 }
 
 struct Generation {
+    discard: bool,
     scene: Arc<PreparedScene>,
+    paint_order: Arc<[usize]>,
     spec: RenderSpec,
     target: usize,
     block: usize,
@@ -143,6 +156,7 @@ struct Constants {
     color: [f32; 4],
     clip: [f32; 4],
     reserved: [f32; 4],
+    auxiliary: [f32; 4],
 }
 
 /// All context calls must be made inside the bridge's isolated graphics entry.
@@ -153,6 +167,7 @@ pub struct Renderer {
     owner: ThreadId,
     _thread_bound: PhantomData<Rc<()>>,
     limits: ResourceLimits,
+    layer_budget: LayerBudget,
     report: ResourceReport,
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
@@ -168,10 +183,30 @@ pub struct Renderer {
     readback: Option<Readback>,
     serial: u64,
     validated_scene: Weak<PreparedScene>,
+    paint_order: Arc<[usize]>,
+    #[cfg(feature = "resource-probe")]
+    last_size: Option<(u32, u32)>,
+}
+
+#[cfg(feature = "resource-probe")]
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        activity::observe(|value| value.retired += 1);
+    }
 }
 
 impl Renderer {
     pub fn new(device: ID3D11Device, epoch: u64, limits: ResourceLimits) -> Result<Self, GpuError> {
+        let budget = LayerBudget::new(limits.layer_bytes);
+        Self::with_layer_budget(device, epoch, limits, budget)
+    }
+
+    pub fn with_layer_budget(
+        device: ID3D11Device,
+        epoch: u64,
+        limits: ResourceLimits,
+        layer_budget: LayerBudget,
+    ) -> Result<Self, GpuError> {
         if epoch == 0
             || limits.upload_slots == 0
             || limits.instances_per_upload == 0
@@ -264,12 +299,13 @@ impl Renderer {
             upload_bytes: limits.upload_slots * limits.instances_per_upload * size_of::<Instance>(),
             ..Default::default()
         };
-        Ok(Self {
+        let renderer = Self {
             device,
             epoch,
             owner: thread::current().id(),
             _thread_bound: PhantomData,
             limits,
+            layer_budget,
             report,
             vertex: required(vertex)?,
             pixel: required(pixel)?,
@@ -285,7 +321,13 @@ impl Renderer {
             readback: None,
             serial: 0,
             validated_scene: Weak::new(),
-        })
+            paint_order: Arc::from([]),
+            #[cfg(feature = "resource-probe")]
+            last_size: None,
+        };
+        #[cfg(feature = "resource-probe")]
+        activity::observe(|value| value.created += 1);
+        Ok(renderer)
     }
 
     fn check(&self, context: &ID3D11DeviceContext) -> Result<(), GpuError> {
@@ -307,11 +349,34 @@ impl Renderer {
     pub fn limits(&self) -> &ResourceLimits {
         &self.limits
     }
+
+    /// Geometry, shaders and upload buffers survive a pixel-budget change.
+    /// Borrowed targets remain charged to the shared budget.
+    pub fn set_layer_limit(&mut self, bytes: usize) {
+        if self.limits.layer_bytes != bytes {
+            self.limits.layer_bytes = bytes;
+            self.release_idle_layers();
+        }
+    }
+
+    pub fn release_displayed_layer(&mut self) {
+        self.displayed = None;
+        self.release_idle_layers();
+    }
+
+    fn release_idle_layers(&mut self) {
+        if self.generating.is_none() {
+            self.layers.retain(|layer| Rc::strong_count(layer) > 1);
+        }
+    }
     pub fn displayed(&self) -> Option<PublishedChartLayer> {
         self.displayed.clone()
     }
     pub fn is_generating(&self) -> bool {
         self.generating.is_some()
+    }
+    pub fn drawn_instances(&self) -> u64 {
+        self.report.drawn_instances
     }
 
     pub fn report(&self) -> ResourceReport {
@@ -362,7 +427,7 @@ impl Renderer {
         {
             return Err(GpuError::LayerCapacity);
         }
-        let bytes = spec.width as usize * spec.height as usize * 4;
+        let bytes = layer_budget::texture_bytes(spec.width, spec.height)?;
         let retained = self.displayed.as_ref().map_or(0, |layer| {
             layer.target.width as usize * layer.target.height as usize * 4
         });
@@ -391,6 +456,7 @@ impl Renderer {
             {
                 return self.busy();
             }
+            let lease = self.layer_budget.reserve(bytes)?;
             let target = texture(&self.device, spec.width, spec.height, false)?;
             let mut view = None;
             unsafe {
@@ -402,7 +468,14 @@ impl Renderer {
                 view: required(view)?,
                 width: spec.width,
                 height: spec.height,
+                _bytes: lease,
             }));
+            #[cfg(feature = "resource-probe")]
+            activity::observe(|value| {
+                value.layer_allocations += 1;
+                value.layer_bytes += bytes;
+                value.peak_layer_bytes = value.peak_layer_bytes.max(value.layer_bytes);
+            });
             self.layers.len() - 1
         };
         let completion = query(&self.device)?;
@@ -410,15 +483,30 @@ impl Renderer {
             context.ClearRenderTargetView(&self.layers[target].view, &[0.0; 4]);
         }
         self.serial += 1;
+        #[cfg(feature = "resource-probe")]
+        if self.last_size != Some((spec.width, spec.height)) {
+            self.last_size = Some((spec.width, spec.height));
+            activity::observe(|value| value.size_commits += 1);
+        }
         // Old session/parameter caches do not consume a second resident budget.
         if scene_changed {
             let keys: HashSet<_> = scene.blocks.iter().map(|block| block.key).collect();
             self.resident.retain(|key, _| keys.contains(key));
+            // Sort only block indices, once per immutable scene. Geometry,
+            // bounds, hit indexes, resident keys and payload storage stay intact.
+            self.paint_order = workspace_paint_order(&scene.blocks);
             // Weak identity detects Arc::make_mut replacements without retaining old histories.
             self.validated_scene = Arc::downgrade(&scene);
         }
+        let paint_order = if spec.style_version == 1 {
+            self.paint_order.clone()
+        } else {
+            Arc::from([])
+        };
         self.generating = Some(Generation {
+            discard: false,
             scene,
+            paint_order,
             spec,
             target,
             block: 0,
@@ -433,6 +521,23 @@ impl Renderer {
     fn busy<T>(&mut self) -> Result<T, GpuError> {
         self.report.pressure_returns += 1;
         Err(GpuError::ResourceBusy)
+    }
+
+    /// Stop issuing obsolete draws, then fence already submitted commands.
+    /// The old displayed texture remains valid; a partial layer is never published.
+    pub fn retire_generation(&mut self, context: &ID3D11DeviceContext) -> Result<(), GpuError> {
+        self.check(context)?;
+        if let Some(work) = &mut self.generating {
+            work.discard = true;
+            if !work.submitted {
+                unsafe {
+                    context.End(&work.completion);
+                    context.Flush();
+                }
+                work.submitted = true;
+            }
+        }
+        Ok(())
     }
 
     /// No CPU wait and no cancellation of submitted work.
@@ -452,6 +557,9 @@ impl Renderer {
         let result = self.tick_generation(context, &mut work);
         match result {
             Ok(true) => {
+                if work.discard {
+                    return Ok(None);
+                }
                 let state = &work.scene.state;
                 let layer = PublishedChartLayer {
                     version: LayerVersion {
@@ -491,8 +599,17 @@ impl Renderer {
         self.bind(context, work);
         let mut draws = 0;
         let mut visited = 0;
+        let started = std::time::Instant::now();
         while draws < self.limits.draws_per_tick && visited < BLOCKS_PER_TICK {
-            let Some(block) = work.scene.blocks.get(work.block) else {
+            if visited > 0 && started.elapsed() >= std::time::Duration::from_micros(750) {
+                break;
+            }
+            let index = work
+                .paint_order
+                .get(work.block)
+                .copied()
+                .unwrap_or(work.block);
+            let Some(block) = work.scene.blocks.get(index) else {
                 break;
             };
             visited += 1;
@@ -557,12 +674,14 @@ impl Renderer {
                 };
             }
             if spec.style_version == 1 && block.key.kind & (1 << 17) != 0 {
-                spec.color = [0.55, 0.55, 0.58, 0.58];
+                let [r, g, b] = spec.auxiliary_color;
+                spec.color = [r, g, b, 0.48];
+                spec.line_width *= 0.85;
             }
             if spec.style_version == 1 && block.key.kind & (1 << 18) != 0 {
                 spec.color[3] = 0.95;
             }
-            self.set_constants(context, block.origin, &spec);
+            self.set_constants(context, block, &spec);
             let stride = size_of::<Instance>() as u32;
             let buffers = [Some(buffer)];
             unsafe {
@@ -633,6 +752,7 @@ impl Renderer {
                     .count();
                 let changed = &block.instances[prefix..];
                 if !changed.is_empty() {
+                    self.report.resident_revisions += 1;
                     update_instances(context, &entry.buffer, prefix, changed);
                     self.report.uploaded_bytes += std::mem::size_of_val(changed) as u64;
                     self.report.partial_uploads += u64::from(prefix > 0);
@@ -643,6 +763,7 @@ impl Renderer {
             }
         }
         self.resident.remove(&block.key);
+        self.report.resident_misses += 1;
         while self.resident.len() >= self.limits.resident_blocks
             || self.report().resident_bytes + bytes > self.limits.resident_bytes
         {
@@ -655,6 +776,7 @@ impl Renderer {
                 return Ok(None);
             };
             self.resident.remove(&key);
+            self.report.resident_evictions += 1;
         }
         let buffer = buffer(&self.device, bytes, D3D11_BIND_VERTEX_BUFFER, false)?;
         update_instances(context, &buffer, 0, &block.instances);
@@ -706,7 +828,13 @@ impl Renderer {
         }
     }
 
-    fn set_constants(&self, context: &ID3D11DeviceContext, origin: Point, spec: &RenderSpec) {
+    fn set_constants(
+        &self,
+        context: &ID3D11DeviceContext,
+        block: &PreparedBlock,
+        spec: &RenderSpec,
+    ) {
+        let origin = block.origin;
         let scale = [
             spec.width as f64 / spec.viewport.width,
             (if spec.y_down { 1.0 } else { -1.0 }) * spec.height as f64 / spec.viewport.height,
@@ -724,7 +852,13 @@ impl Renderer {
             half_width: spec.line_width * 0.5,
             color: spec.color,
             clip: spec.clip.map(|v| v as f32),
-            reserved: [spec.style_version as f32, 0.55, 0.55, 0.58],
+            reserved: [
+                spec.style_version as f32,
+                spec.auxiliary_color[0],
+                spec.auxiliary_color[1],
+                spec.auxiliary_color[2],
+            ],
+            auxiliary: [block.instances.stem_alpha(spec), 0.0, 0.0, 0.0],
         };
         unsafe {
             context.UpdateSubresource(
@@ -864,6 +998,26 @@ fn completed(context: &ID3D11DeviceContext, query: &ID3D11Query) -> Result<bool,
     Ok(done.as_bool())
 }
 
+fn workspace_paint_order(blocks: &[Arc<PreparedBlock>]) -> Arc<[usize]> {
+    let is_trend = |block: &Arc<PreparedBlock>| block.key.kind & (1 << 17) != 0;
+    if !blocks.iter().any(is_trend) {
+        return Arc::from([]);
+    }
+    // Keep each role stable, including both XY components and block seams.
+    blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| is_trend(block))
+        .chain(
+            blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| !is_trend(block)),
+        )
+        .map(|(index, _)| index)
+        .collect()
+}
+
 fn buffer(
     device: &ID3D11Device,
     bytes: usize,
@@ -949,4 +1103,38 @@ fn texture(
         device.CreateTexture2D(&desc, None, Some(&mut texture))?;
     }
     required(texture)
+}
+
+#[cfg(test)]
+mod paint_order_tests {
+    use super::*;
+    use crate::{Coordinate, Point};
+
+    #[test]
+    fn workspace_trends_are_underlaid_without_reordering_xy_samples() {
+        let blocks = [0, 1 << 16, 1 << 17, (1 << 17) | (1 << 16), 0, 1 << 18]
+            .into_iter()
+            .enumerate()
+            .map(|(id, kind)| {
+                Arc::new(PreparedBlock {
+                    key: BlockKey {
+                        dataset: 1,
+                        generation: 1,
+                        parameters: 1,
+                        kind,
+                        id,
+                    },
+                    content_version: 1,
+                    origin: Point {
+                        x: Coordinate::Integer(0),
+                        y: Coordinate::Integer(0),
+                    },
+                    instances: vec![Instance::point(0.0, 0.0)].into(),
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(&*workspace_paint_order(&blocks), &[2, 3, 0, 1, 4, 5]);
+        assert!(workspace_paint_order(&blocks[..2]).is_empty());
+        assert!(workspace_paint_order(&[]).is_empty());
+    }
 }

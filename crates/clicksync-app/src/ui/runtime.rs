@@ -8,14 +8,18 @@ use std::{
     task::{Poll, Waker},
 };
 
-struct FrameWake {
+pub(super) struct FrameWake {
     window: gpui::AnyWindowHandle,
     ready: Cell<bool>,
     waker: RefCell<Option<Waker>>,
 }
 
 impl FrameWake {
-    fn next(window: &Window) -> Rc<Self> {
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.get()
+    }
+
+    pub(super) fn next(window: &Window) -> Rc<Self> {
         let wake = Rc::new(Self {
             window: window.window_handle(),
             ready: Cell::new(false),
@@ -31,7 +35,7 @@ impl FrameWake {
         wake
     }
 
-    async fn wait(&self) {
+    pub(super) async fn wait(&self) {
         // A hidden/minimized window must not stall control ACKs or stop/drain.
         let mut fallback = std::pin::pin!(Timer::after(Duration::from_millis(20)));
         std::future::poll_fn(|cx| {
@@ -53,7 +57,7 @@ pub(super) struct ReceiverId(pub u64);
 pub(super) struct PendingControl {
     pub action: &'static str,
     receiver: ReceiverId,
-    reply: std::sync::mpsc::Receiver<Result<CaptureAck, String>>,
+    reply: std::sync::mpsc::Receiver<Result<crate::backend::polling::ControlAck, String>>,
 }
 pub(super) struct PendingMotion {
     pub id: u64,
@@ -66,7 +70,10 @@ pub(super) struct PendingMotion {
 pub(super) struct RuntimeEvents {
     pub motion: Option<Result<clicksync_capture::observation::MotionResult, String>>,
     pub motion_armed: Option<(bool, CaptureAck)>,
-    pub control: Option<(&'static str, Result<CaptureAck, String>)>,
+    pub control: Option<(
+        &'static str,
+        Result<crate::backend::polling::ControlAck, String>,
+    )>,
     pub inputs: Option<ControlInputBatch>,
     pub chart: Option<Result<Arc<crate::chart::ChartResult>, String>>,
     pub monitors: Vec<(usize, Result<Arc<crate::chart::ChartResult>, String>)>,
@@ -106,13 +113,22 @@ pub(super) struct StartupServices {
     worker: crate::chart::ChartWorker,
     domains: DomainWorker,
     polling_stream: crate::product::polling_stream::Worker,
-    files: FileWorker,
     settings: Settings,
     error: Option<String>,
 }
 
 impl StartupServices {
+    #[cfg(any(test, feature = "ui-restoration-probe"))]
     pub fn new(interactive: bool) -> Self {
+        let settings = if interactive {
+            Settings::load()
+        } else {
+            Settings::default()
+        };
+        Self::new_with_settings(interactive, settings)
+    }
+
+    pub fn new_with_settings(interactive: bool, settings: Settings) -> Self {
         let (backend, error) = if interactive {
             match Backend::spawn_in_process(false) {
                 Ok(backend) => (Some(backend), None),
@@ -122,7 +138,7 @@ impl StartupServices {
             (None, None)
         };
         let settings = if interactive {
-            Settings::load()
+            settings
         } else {
             Settings::default()
         };
@@ -139,7 +155,6 @@ impl StartupServices {
             worker: crate::chart::ChartWorker::spawn_with_budget(byte_budget),
             domains: DomainWorker::spawn(),
             polling_stream: crate::product::polling_stream::Worker::spawn(),
-            files: FileWorker::spawn(),
             settings,
             error,
         }
@@ -152,14 +167,22 @@ impl AppRuntime {
         Self::from_services(StartupServices::new(interactive))
     }
 
+    #[cfg(any(test, feature = "ui-restoration-probe"))]
     pub fn from_services(services: StartupServices) -> (Rc<RefCell<Self>>, Option<String>) {
+        Self::from_services_with_files(services, FileWorker::spawn())
+    }
+
+    pub fn from_services_with_files(
+        services: StartupServices,
+        files: FileWorker,
+    ) -> (Rc<RefCell<Self>>, Option<String>) {
         (
             Rc::new(RefCell::new(Self {
                 backend: services.backend,
                 worker: services.worker,
                 domains: services.domains,
                 polling_stream: services.polling_stream,
-                files: services.files,
+                files,
                 settings: services.settings,
                 preferred_device: None,
                 device_catalog: Default::default(),
@@ -184,6 +207,7 @@ impl AppRuntime {
         let receiver = ReceiverId(self.next_receiver);
         self.next_receiver += 1;
         self.current_receiver = Some(receiver);
+        self.worker.set_schedule(Default::default());
         receiver
     }
     pub fn attach_after_handoff(&mut self, previous: ReceiverId) -> ReceiverId {
@@ -202,6 +226,7 @@ impl AppRuntime {
             for slot in 0..crate::chart::trial::MAX_DEMANDS {
                 self.worker.remove_view(slot);
             }
+            self.worker.set_schedule(Default::default());
             if let Some(backend) = &self.backend {
                 backend.set_capture_permitted(false);
             }
@@ -210,6 +235,9 @@ impl AppRuntime {
     }
     pub fn status(&self) -> Option<AppStatus> {
         self.backend.as_ref().map(Backend::state)
+    }
+    pub fn control_view(&self) -> Option<crate::backend::polling::ControlView> {
+        self.backend.as_ref().map(Backend::control_view)
     }
     pub fn accepts_receiver(&self, receiver: ReceiverId) -> bool {
         !self.closed && self.current_receiver == Some(receiver)
@@ -264,7 +292,7 @@ impl AppRuntime {
         if let Some(backend) = &self.backend {
             backend.set_capture_permitted(false);
             self.page_reset_pending = true;
-            backend.state().generation + 1
+            backend.control_view().generation + 1
         } else {
             0
         }
@@ -275,6 +303,18 @@ impl AppRuntime {
         action: &'static str,
         command: ControlCommand,
     ) -> Result<(), String> {
+        self.enqueue_ui(
+            receiver,
+            action,
+            crate::backend::polling::UiCommand::Capture(command),
+        )
+    }
+    pub fn enqueue_ui(
+        &mut self,
+        receiver: ReceiverId,
+        action: &'static str,
+        command: crate::backend::polling::UiCommand,
+    ) -> Result<(), String> {
         if self.closed || self.current_receiver != Some(receiver) {
             return Err("capture receiver expired".into());
         }
@@ -282,7 +322,16 @@ impl AppRuntime {
             return Err("capture control busy".into());
         }
         let backend = self.backend.as_ref().ok_or("capture backend unavailable")?;
-        let reply = backend.enqueue_tracked(command)?;
+        if matches!(
+            &command,
+            crate::backend::polling::UiCommand::Capture(
+                ControlCommand::Start { .. } | ControlCommand::Resume
+            )
+        ) {
+            // Establish admission headroom before capture can append its first block.
+            self.worker.set_capture_priority(true);
+        }
+        let reply = backend.enqueue_ui(command)?;
         self.pending_control = Some(PendingControl {
             action,
             receiver,
@@ -311,6 +360,18 @@ impl AppRuntime {
             return Err("chart receiver expired".into());
         }
         self.worker.submit_view(receiver.0, slot, request)
+    }
+
+    pub fn configure_chart_views(
+        &self,
+        receiver: ReceiverId,
+        schedule: crate::chart::trial::DemandSchedule,
+    ) -> Result<(), String> {
+        if self.closed || self.current_receiver != Some(receiver) {
+            return Err("chart receiver expired".into());
+        }
+        self.worker.set_schedule(schedule);
+        Ok(())
     }
     pub fn submit_domain(&mut self, receiver: ReceiverId, request: AnalysisRequest) {
         if !self.closed && self.current_receiver == Some(receiver) {
@@ -349,6 +410,18 @@ impl AppRuntime {
     /// The driver calls this once per turn; view callbacks never call worker.take().
     pub fn poll(&mut self, receiver: ReceiverId) -> RuntimeEvents {
         self.polls += 1;
+        let capture_priority = self
+            .pending_control
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.action, "start" | "resume"))
+            || self.backend.as_ref().is_some_and(|backend| {
+                matches!(
+                    backend.capture_phase(),
+                    crate::backend::CapturePhase::Collecting
+                        | crate::backend::CapturePhase::Draining
+                )
+            });
+        self.worker.set_capture_priority(capture_priority);
         let mut events = RuntimeEvents {
             motion: None,
             motion_armed: None,
@@ -421,10 +494,16 @@ impl AppRuntime {
             && let Some(current) = self.current_receiver
         {
             self.page_reset_pending = false;
-            let generation = self
+            let published = self
                 .backend
                 .as_ref()
-                .map_or(1, |backend| backend.state().generation + 1);
+                .map_or(0, |backend| backend.control_view().generation);
+            let acknowledged = events
+                .control
+                .as_ref()
+                .and_then(|(_, result)| result.as_ref().ok())
+                .map_or(0, |reply| reply.generation());
+            let generation = published.max(acknowledged) + 1;
             if let Err(error) =
                 self.enqueue_control(current, "reset", ControlCommand::Reset { generation })
                 && live
@@ -438,7 +517,7 @@ impl AppRuntime {
                 events.inputs = Some(inputs);
             }
         }
-        if let Some((owner, answer)) = self.worker.take_completion() {
+        if let Some((owner, answer)) = self.worker.take_view_update(0) {
             if live && owner == receiver.0 {
                 events.chart = Some(answer);
             } else {
@@ -446,7 +525,7 @@ impl AppRuntime {
             }
         }
         for slot in 1..crate::chart::trial::MAX_DEMANDS {
-            if let Some((owner, answer)) = self.worker.take_view_completion(slot) {
+            if let Some((owner, answer)) = self.worker.take_view_update(slot) {
                 if live && owner == receiver.0 {
                     events.monitors.push((slot, answer));
                 } else {
@@ -540,11 +619,28 @@ impl AppRuntime {
         cx.spawn(async move |cx| {
             let mut frame: Option<Rc<FrameWake>> = None;
             loop {
-                if let Some(frame) = &frame {
-                    frame.wait().await;
-                } else {
-                    Timer::after(Duration::from_millis(20)).await;
-                }
+                let chart_updates = runtime.borrow().worker.updates();
+                let waiting_frame = frame.clone();
+                let regular = async move {
+                    if let Some(frame) = &waiting_frame {
+                        frame.wait().await;
+                    } else {
+                        Timer::after(Duration::from_millis(20)).await;
+                    }
+                };
+                let mut regular = std::pin::pin!(regular);
+                let mut chart_ready = std::pin::pin!(chart_updates.wait());
+                std::future::poll_fn(|cx| {
+                    if chart_ready.as_mut().poll(cx).is_ready()
+                        || regular.as_mut().poll(cx).is_ready()
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                drop(regular);
                 if runtime.borrow().is_closed() {
                     break;
                 }
@@ -733,24 +829,28 @@ mod tests {
         runtime.borrow_mut().invalidate(first);
         let second = runtime.borrow_mut().attach_after_handoff(first);
         sender
-            .send(Ok(CaptureAck {
-                command: clicksync_core::protocol::CommandTag::Resume,
-                generation: 7,
-                cutoff: 23,
-                queued: 23,
-                ticks: 100,
-                timestamp_frequency: 1000,
-                complete: true,
-                overflow: 0,
-                queue_high_watermark: 0,
-                devices: Vec::new(),
-                error: None,
-            }))
+            .send(Ok(crate::backend::polling::ControlAck::Record(
+                CaptureAck {
+                    command: clicksync_core::protocol::CommandTag::Resume,
+                    generation: 7,
+                    cutoff: 23,
+                    queued: 23,
+                    ticks: 100,
+                    timestamp_frequency: 1000,
+                    complete: true,
+                    overflow: 0,
+                    queue_high_watermark: 0,
+                    devices: Vec::new(),
+                    error: None,
+                },
+            )))
             .unwrap();
         let events = runtime.borrow_mut().poll(second);
         let (action, answer) = events.control.unwrap();
         assert_eq!(action, "resume");
-        let ack = answer.unwrap();
+        let crate::backend::polling::ControlAck::Record(ack) = answer.unwrap() else {
+            panic!("record ACK required")
+        };
         assert_eq!((ack.generation, ack.queued), (7, 23));
         assert_eq!(runtime.borrow().discarded_results, 0);
         assert!(runtime.borrow().pending_control.is_none());
@@ -775,6 +875,75 @@ mod tests {
         assert!(runtime.borrow().pending_control.is_none());
         assert_eq!(runtime.borrow().current_receiver, Some(second));
         assert_eq!(runtime.borrow().discarded_results, 1);
+        runtime.borrow_mut().shutdown().unwrap();
+    }
+
+    #[test]
+    fn retired_receiver_cannot_change_chart_visibility_after_window_handoff() {
+        let (runtime, _) = AppRuntime::new(false);
+        let first = runtime.borrow_mut().attach();
+        let hidden = crate::chart::trial::DemandSchedule::new(&[]).unwrap();
+        runtime
+            .borrow()
+            .configure_chart_views(first, hidden)
+            .unwrap();
+        runtime.borrow_mut().invalidate(first);
+        let second = runtime.borrow_mut().attach();
+        assert!(
+            runtime
+                .borrow()
+                .configure_chart_views(first, hidden)
+                .is_err()
+        );
+        runtime
+            .borrow()
+            .configure_chart_views(second, Default::default())
+            .unwrap();
+        runtime.borrow_mut().shutdown().unwrap();
+    }
+    #[test]
+    fn late_count_ack_is_discarded_and_count_handoff_keeps_its_typed_identity() {
+        let (runtime, _) = AppRuntime::new(false);
+        let first = runtime.borrow_mut().attach();
+        let (sender, reply) = std::sync::mpsc::channel();
+        runtime.borrow_mut().pending_control = Some(PendingControl {
+            action: "start",
+            receiver: first,
+            reply,
+        });
+        runtime.borrow_mut().invalidate(first);
+        let second = runtime.borrow_mut().attach();
+        sender
+            .send(Ok(crate::backend::polling::ControlAck::Counts(
+                clicksync_capture::polling::Ack {
+                    generation: 7,
+                    ticks: 100,
+                    frequency: 1000,
+                },
+            )))
+            .unwrap();
+        assert!(runtime.borrow_mut().poll(second).control.is_none());
+        let (sender, reply) = std::sync::mpsc::channel();
+        runtime.borrow_mut().pending_control = Some(PendingControl {
+            action: "resume",
+            receiver: second,
+            reply,
+        });
+        runtime.borrow_mut().invalidate(second);
+        let third = runtime.borrow_mut().attach_after_handoff(second);
+        sender
+            .send(Ok(crate::backend::polling::ControlAck::Counts(
+                clicksync_capture::polling::Ack {
+                    generation: 8,
+                    ticks: 200,
+                    frequency: 1000,
+                },
+            )))
+            .unwrap();
+        let (_, reply) = runtime.borrow_mut().poll(third).control.unwrap();
+        assert!(
+            matches!(reply.unwrap(),crate::backend::polling::ControlAck::Counts(a) if a.generation==8)
+        );
         runtime.borrow_mut().shutdown().unwrap();
     }
 }

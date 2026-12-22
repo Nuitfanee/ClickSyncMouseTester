@@ -1,12 +1,13 @@
-use crate::chart::labels::Unit;
+use crate::chart::{
+    ChartResult, DatasetChart,
+    labels::{Unit, compact_number},
+};
 use clicksync_chart::{
     Axis, Coordinate, Metric,
-    analysis::detail::{
-        DetailStatistics, HistogramStatistics, StatisticKind, StatisticUnit, StatisticValue,
-    },
+    analysis::detail::{DetailStatistics, Statistic, StatisticKind, StatisticUnit, StatisticValue},
 };
 
-fn label(kind: StatisticKind, axis: Option<Axis>, english: bool) -> String {
+fn label(kind: StatisticKind, axis: Option<Axis>, metric: Metric, english: bool) -> String {
     use StatisticKind as K;
     let (zh, en) = match kind {
         K::Samples => ("有效样本数", "Valid samples"),
@@ -23,12 +24,15 @@ fn label(kind: StatisticKind, axis: Option<Axis>, english: bool) -> String {
         K::PathLength => ("累计路程", "Total travel"),
         K::Width => ("横向覆盖", "X coverage"),
         K::Height => ("纵向覆盖", "Y coverage"),
-        K::ModalRange => ("最高柱区间", "Modal bin"),
-        K::ModalShare => ("最高柱占比", "Modal share"),
+        K::ModalRange => ("最常见区间", "Modal bin"),
+        K::ModalShare => ("该区间占比", "Modal share"),
     };
     let name = if english { en } else { zh };
     match axis {
-        Some(axis) => format!("{} {name}", if axis == Axis::X { "X" } else { "Y" }),
+        Some(axis) => {
+            let [x, y] = crate::product::axis_symbols(metric);
+            format!("{} {name}", if axis == Axis::X { x } else { y })
+        }
         None => name.into(),
     }
 }
@@ -58,72 +62,152 @@ fn value(value: Option<StatisticValue>, unit: StatisticUnit) -> String {
     }
 }
 
+fn observed_range(metric: Metric, [low, high]: [f64; 2]) -> String {
+    let unit = Unit::metric(metric).symbol();
+    let format = |v: f64, digits| {
+        if matches!(metric, Metric::Count(_) | Metric::Cumulative(_)) {
+            v.to_string()
+        } else {
+            compact_number(v, digits)
+        }
+    };
+    if low == high {
+        return format!("{} {unit}", format(low, 5));
+    }
+    for digits in 5..=15 {
+        let (first, last) = (format(low, digits), format(high, digits));
+        if first != last {
+            return format!("{first} – {last} {unit}");
+        }
+    }
+    format!("{low} – {high} {unit}")
+}
+
 pub(super) fn rows(
     statistics: &DetailStatistics,
-    histogram: Option<HistogramStatistics>,
-    metric: Metric,
+    dataset: &DatasetChart,
+    result: &ChartResult,
     english: bool,
 ) -> Vec<(String, String)> {
-    let mut rows: Vec<_> = statistics
-        .rows
-        .iter()
-        .map(|row| {
-            (
-                label(row.kind, row.axis, english),
-                value(row.value, row.unit),
-            )
-        })
-        .collect();
-    if let Some(histogram) = histogram {
-        let unit = Unit::metric(metric);
+    let metric = result.request.parameters.metric;
+    let unit = Unit::metric(metric);
+    let summary_row = |row: &Statistic| {
+        let number = match (dataset.histogram_statistics, row.value) {
+            (Some(_), Some(StatisticValue::Scalar(number))) => {
+                format!("{} {}", compact_number(number, 4), unit.symbol())
+            }
+            _ => value(row.value, row.unit),
+        };
+        (label(row.kind, row.axis, metric, english), number)
+    };
+    let mut summary = statistics.rows.iter().map(summary_row);
+    let Some(histogram) = dataset.histogram_statistics else {
+        return summary.collect();
+    };
+    let mut rows: Vec<_> = summary.by_ref().take(1).collect(); // Valid sample count
+    let bins = &dataset.histogram;
+    let (_, tails) = result.histogram_axis();
+    let bin_range = |index: usize| {
+        let bin = bins[index];
+        unit.histogram_range_with_tails(metric, bin, index + 1 == bins.len(), tails.at(bins, bin))
+    };
+    if let Some(extent) = dataset.histogram_extent {
         rows.push((
-            label(StatisticKind::ModalRange, None, english),
-            format!(
-                "{} {}",
-                unit.histogram_range(metric, histogram.modal_bin, histogram.last),
-                unit.symbol()
-            ),
-        ));
-        rows.push((
-            label(StatisticKind::ModalShare, None, english),
-            value(
-                Some(StatisticValue::Scalar(histogram.modal_share)),
-                StatisticUnit::Percent,
-            ),
+            (if english {
+                "Observed range"
+            } else {
+                "实测范围"
+            })
+            .into(),
+            observed_range(metric, extent),
         ));
     }
+    if statistics.displacement_directions.is_none() {
+        let (percent, tail) = match metric {
+            Metric::Interval | Metric::IntervalTrend => (99, histogram.p99_bin),
+            Metric::Frequency | Metric::RawFrequency => (5, histogram.p05_bin),
+            _ => (95, histogram.p95_bin),
+        };
+        for (percent, index) in [(50, histogram.p50_bin), (percent, tail)] {
+            let label = if english {
+                format!("P{percent} bin")
+            } else {
+                format!("P{percent} 分位箱")
+            };
+            rows.push((label, format!("{} {}", bin_range(index), unit.symbol())));
+        }
+    }
+    rows.extend(summary);
+    let modal = histogram.modal_bin;
+    rows.push((
+        label(StatisticKind::ModalRange, None, metric, english),
+        format!(
+            "{} {}",
+            unit.histogram_range_with_tails(metric, modal, histogram.last, tails.at(bins, modal)),
+            unit.symbol()
+        ),
+    ));
+    rows.push((
+        label(StatisticKind::ModalShare, None, metric, english),
+        format!("{}%", compact_number(histogram.modal_share, 3)),
+    ));
     rows
 }
 
-pub(super) fn explanation(metric: Metric, histogram: bool, english: bool) -> Option<&'static str> {
-    let (zh, en) = if histogram {
-        (
-            "按样本值统计，不使用柱高。",
-            "Summarizes sample values, not bar heights.",
-        )
+pub(super) fn direction_shares(
+    counts: [usize; 3],
+    samples: usize,
+    english: bool,
+    palette: crate::ui::design::Palette,
+) -> gpui::Div {
+    use gpui::{FontWeight, div, prelude::*, px, rgb};
+    let labels = if english {
+        ["Negative", "Zero", "Positive"]
     } else {
-        match metric {
-            Metric::Trajectory | Metric::PathLength => (
-                "路程累加所选报告的位移。",
-                "Travel sums selected report deltas.",
-            ),
-            Metric::Velocity(_) | Metric::VelocityMagnitude | Metric::PathSpeed => (
-                "按滤波后的样本统计，非时长加权。",
-                "Filtered samples; not time-weighted.",
-            ),
-            Metric::IntervalTrend | Metric::Frequency | Metric::CountTrend(_) => {
-                ("统计平滑后的样本。", "Summarizes smoothed samples.")
-            }
-            Metric::RawFrequency => (
-                "逐报告 Hz 的均值，并非整体报告率。",
-                "Mean per-report Hz, not the overall report rate.",
-            ),
-            Metric::Count(_)
-            | Metric::DeltaMagnitude
-            | Metric::Cumulative(_)
-            | Metric::Interval => {
-                return None;
-            }
+        ["负向", "零位移", "正向"]
+    };
+    let mut group = div().flex().justify_between().gap(px(4.0)).pt(px(3.0));
+    for (label, count) in labels.into_iter().zip(counts) {
+        let share = compact_number(count as f64 * 100.0 / samples as f64, 3);
+        group = group.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().text_color(rgb(palette.muted)).child(label))
+                .child(
+                    div()
+                        .font_family(crate::ui::design::DISPLAY_FONT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{share}%")),
+                ),
+        );
+    }
+    group
+}
+
+pub(super) fn explanation(metric: Metric, histogram: bool, english: bool) -> Option<&'static str> {
+    if histogram {
+        return None;
+    }
+    let (zh, en) = match metric {
+        Metric::Trajectory | Metric::PathLength => (
+            "路程累加所选报告的位移。",
+            "Travel sums selected report deltas.",
+        ),
+        Metric::Velocity(_) | Metric::VelocityMagnitude | Metric::PathSpeed => (
+            "按滤波后的样本统计，非时长加权。",
+            "Filtered samples; not time-weighted.",
+        ),
+        Metric::IntervalTrend | Metric::Frequency | Metric::CountTrend(_) => {
+            ("统计平滑后的样本。", "Summarizes smoothed samples.")
+        }
+        Metric::RawFrequency => (
+            "逐报告 Hz 的均值，并非整体报告率。",
+            "Mean per-report Hz, not the overall report rate.",
+        ),
+        Metric::Count(_) | Metric::DeltaMagnitude | Metric::Cumulative(_) | Metric::Interval => {
+            return None;
         }
     };
     Some(if english { en } else { zh })
@@ -151,9 +235,31 @@ mod tests {
         );
         assert_eq!(value(None, StatisticUnit::Percent), "—");
         assert_eq!(
-            label(StatisticKind::PeakAbsolute, Some(Axis::Y), false),
+            label(
+                StatisticKind::PeakAbsolute,
+                Some(Axis::Y),
+                Metric::Velocity(Axis::Y),
+                false
+            ),
             "Y 绝对峰值"
         );
-        assert_eq!(label(StatisticKind::Mean, Some(Axis::X), true), "X Mean");
+        assert_eq!(
+            label(
+                StatisticKind::PeakAbsolute,
+                Some(Axis::Y),
+                Metric::Count(Axis::X),
+                false
+            ),
+            "ΔY 绝对峰值"
+        );
+        assert_eq!(
+            label(
+                StatisticKind::Mean,
+                Some(Axis::X),
+                Metric::Cumulative(Axis::X),
+                true
+            ),
+            "X Mean"
+        );
     }
 }

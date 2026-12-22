@@ -1,6 +1,6 @@
 [package]
 name = "clicksync-app"
-version = "0.8.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT"
@@ -10,8 +10,8 @@ publish = false
 ui-restoration-probe = [
     "dep:png",
     "gpui/frame-timing",
+    "clicksync-chart/resource-probe",
     "clicksync-capture/controlled-input",
-    "windows/Win32_UI_Input_KeyboardAndMouse",
 ]
 
 [dependencies]
@@ -49,5 +49,6 @@ windows = { version = "=0.61.3", features = [
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
 ] }

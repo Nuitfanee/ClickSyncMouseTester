@@ -13,8 +13,6 @@ use windows_sys::Win32::{
 const MAX_INPUT_CAPS: usize = 256;
 const GENERIC_DESKTOP: u16 = 0x01;
 const MOUSE: u16 = 0x02;
-const KEYBOARD: u16 = 0x06;
-const KEYBOARD_KEYS: u16 = 0x07;
 const DATA_VARIABLE: u16 = 0x02;
 const GENERIC_DESKTOP_X: u16 = 0x30;
 const GENERIC_DESKTOP_Y: u16 = 0x31;
@@ -107,28 +105,6 @@ pub(super) fn names(path: &str) -> (String, String) {
     )
 }
 
-pub(super) fn typing_keyboard(path: &str) -> Option<bool> {
-    let data = Descriptor::read(path)?;
-    let caps = &data.caps;
-    if caps.NumberInputButtonCaps as usize > MAX_INPUT_CAPS {
-        return None;
-    }
-    if (caps.UsagePage, caps.Usage) != (GENERIC_DESKTOP, KEYBOARD)
-        || caps.NumberInputButtonCaps == 0
-    {
-        return Some(false);
-    }
-    let mut buttons = vec![HIDP_BUTTON_CAPS::default(); caps.NumberInputButtonCaps as usize];
-    let mut count = caps.NumberInputButtonCaps;
-    if unsafe { HidP_GetButtonCaps(HidP_Input, buttons.as_mut_ptr(), &mut count, data.data()) }
-        != HIDP_STATUS_SUCCESS
-        || count as usize > buttons.len()
-    {
-        return None;
-    }
-    Some(typing_matrix(&buttons[..count as usize]))
-}
-
 /// Relative axes prove a declared function, not whether a physical mouse sensor exists.
 pub(super) fn relative_mouse(path: &str) -> Option<bool> {
     let data = Descriptor::read(path)?;
@@ -193,36 +169,6 @@ fn relative_axes(values: &[HIDP_VALUE_CAPS]) -> bool {
         }
     }
     reports.iter().any(|(_, _, axes)| *axes == 3)
-}
-
-/// A full keyboard declares independent bits for letters, digits, Enter and Space.
-/// Keyboard arrays used for mouse macros and modifier-only bits are not this evidence.
-fn typing_matrix(buttons: &[HIDP_BUTTON_CAPS]) -> bool {
-    const FIRST: u16 = 0x04; // A
-    const ENTER: u16 = 0x28;
-    const SPACE: u16 = 0x2c;
-    const REQUIRED: u64 = ((1 << (ENTER - FIRST + 1)) - 1) | (1 << (SPACE - FIRST));
-    let mut reports = [0u64; 256];
-    for button in buttons {
-        if button.UsagePage != KEYBOARD_KEYS || button.BitField & 0x03 != DATA_VARIABLE {
-            continue;
-        }
-        let (first, last) = unsafe {
-            if button.IsRange {
-                (
-                    button.Anonymous.Range.UsageMin,
-                    button.Anonymous.Range.UsageMax,
-                )
-            } else {
-                let usage = button.Anonymous.NotRange.Usage;
-                (usage, usage)
-            }
-        };
-        for usage in first.max(FIRST)..=last.min(SPACE) {
-            reports[button.ReportID as usize] |= 1 << (usage - FIRST);
-        }
-    }
-    reports.iter().any(|keys| keys & REQUIRED == REQUIRED)
 }
 
 #[cfg(test)]
@@ -315,63 +261,5 @@ mod tests {
     fn unavailable_hid_descriptor_is_unknown_not_confirmed_absence() {
         let path = r"\\?\HID#clicksync-invalid-descriptor";
         assert_eq!(relative_mouse(path), None);
-        assert_eq!(typing_keyboard(path), None);
-    }
-
-    fn range(first: u16, last: u16, bits: u16, report: u8) -> HIDP_BUTTON_CAPS {
-        HIDP_BUTTON_CAPS {
-            UsagePage: KEYBOARD_KEYS,
-            IsRange: true,
-            BitField: bits,
-            ReportID: report,
-            Anonymous: HIDP_BUTTON_CAPS_0 {
-                Range: HIDP_BUTTON_CAPS_0_0 {
-                    UsageMin: first,
-                    UsageMax: last,
-                    ..Default::default()
-                },
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn independent_typing_keys_distinguish_full_keyboard_from_mouse_macro_arrays() {
-        // GL68's NKRO collection: report 1, individual key bits 0x04..0x70.
-        assert!(typing_matrix(&[range(0x04, 0x70, 0x02, 1)]));
-        // VAXEE's macro collection: modifiers plus an array of arbitrary key usages.
-        assert!(!typing_matrix(&[
-            range(0xe0, 0xe7, 0x02, 2),
-            range(0x00, 0xff, 0x00, 2)
-        ]));
-        assert!(!typing_matrix(&[range(0x04, 0x70, 0x03, 1)])); // constant padding
-        assert!(!typing_matrix(&[range(0x04, 0x1d, 0x02, 1)])); // letters alone
-        assert!(typing_matrix(&[
-            range(0x04, 0x1d, 0x02, 1),
-            range(0x1e, 0x70, 0x02, 1)
-        ]));
-        assert!(!typing_matrix(&[
-            range(0x04, 0x1d, 0x02, 1),
-            range(0x1e, 0x70, 0x02, 2)
-        ]));
-        let mut vendor = range(0x04, 0x70, 0x02, 1);
-        vendor.UsagePage = 0xff00;
-        assert!(!typing_matrix(&[vendor]));
-        let space = HIDP_BUTTON_CAPS {
-            UsagePage: KEYBOARD_KEYS,
-            BitField: DATA_VARIABLE,
-            ReportID: 255,
-            Anonymous: HIDP_BUTTON_CAPS_0 {
-                NotRange: HIDP_BUTTON_CAPS_0_1 {
-                    Usage: 0x2c,
-                    ..Default::default()
-                },
-            },
-            ..Default::default()
-        };
-        assert!(typing_matrix(&[range(0x04, 0x28, 0x02, 255), space]));
-        assert!(!typing_matrix(&[range(0x04, 0x28, 0x02, 255)]));
-        assert!(!typing_matrix(&[range(0x70, 0x04, 0x02, 1)]));
-        assert!(!typing_matrix(&[]));
     }
 }

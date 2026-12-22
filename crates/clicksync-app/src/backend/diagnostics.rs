@@ -100,7 +100,7 @@ impl Backend {
             .spawn(move || {
                 let mut output = BufWriter::new(file);
                 writeln!(output, "{}", serde_json::json!({
-                    "type":"identity","schema_version":2,"app_process_id":std::process::id(),
+                    "type":"identity","schema_version":3,"app_process_id":std::process::id(),
                     "capture_process_id":std::process::id(),"window_id":window_id,
                     "source":if raw_input_window == 0 { "controlled replay" } else { "Windows Raw Input" },
                     "raw_input_window":raw_input_window,"started_unix_ms":stamp.as_millis(),
@@ -130,6 +130,8 @@ impl Backend {
 
 struct Sample {
     elapsed: f64,
+    count_status: Option<clicksync_capture::polling::Status>,
+    counts: Option<clicksync_capture::polling::Observation>,
     state: AppStatus,
     delivery: DeliverySnapshot,
     generation: u64,
@@ -154,6 +156,8 @@ impl Sample {
         unsafe { GetWindowThreadProcessId(foreground, Some(&mut foreground_pid)) };
         Self {
             elapsed: origin.elapsed().as_secs_f64(),
+            count_status: shared.polling.status(),
+            counts: shared.polling.latest(),
             state: state.lock().expect("application status lock").clone(),
             delivery: shared.delivery.snapshot(),
             generation: shared.generation.load(Ordering::Acquire),
@@ -169,7 +173,9 @@ impl Sample {
     }
     fn rates(&self, before: &Self) -> Option<(f64, f64)> {
         let elapsed = self.elapsed - before.elapsed;
-        if elapsed <= 0.0
+        if self.count_status.is_some()
+            || before.count_status.is_some()
+            || elapsed <= 0.0
             || self.generation != before.generation
             || self.generation != self.state.generation
             || before.generation != before.state.generation
@@ -204,15 +210,55 @@ fn write_sample(
 ) -> Result<(), String> {
     let rates = previous.and_then(|p| s.rates(p));
     let d = s.delivery;
+    let count = s.counts.filter(|p| {
+        s.count_status.as_ref().is_some_and(|status| {
+            status.generation == p.count.generation && status.segment == p.count.segment
+        })
+    });
+    let count_rates = previous.and_then(|before| {
+        let before_status = before.count_status.as_ref()?;
+        let after_status = s.count_status.as_ref()?;
+        if before_status.phase != clicksync_capture::polling::Phase::Collecting
+            || after_status.phase != before_status.phase
+            || before.permit != s.permit
+            || before.observation != s.observation
+            || before.foreground_window != s.foreground_window
+        {
+            return None;
+        }
+        let a = before.counts?.count;
+        let b = count?.count;
+        if a.generation != b.generation
+            || a.segment != b.segment
+            || a.generation != before_status.generation
+            || a.segment != before_status.segment
+            || a.sequence >= b.sequence
+            || a.frequency != b.frequency
+            || a.ticks >= b.ticks
+        {
+            return None;
+        }
+        let seconds = (b.ticks - a.ticks) as f64 / b.frequency as f64;
+        Some((
+            (b.total.checked_sub(a.total)?) as f64 / seconds,
+            (b.motion.checked_sub(a.motion)?) as f64 / seconds,
+        ))
+    });
     writeln!(output, "{}", serde_json::json!({
         "type":"sample","elapsed_seconds":s.elapsed,"final_sample":final_sample,
         "foreground_pid":s.foreground_pid,"foreground_window":s.foreground_window,
         "target_window":s.target_window,"target_foreground":s.foreground_window==s.target_window,
         "ui_observation_version":s.observation>>2,"ui_active":s.observation&1!=0,
         "cursor_locked":s.observation&2!=0,
-        "producer_generation":s.generation,"permit_ticket":s.permit,"producer_active":s.active,
-        "producer_captured":s.captured,"producer_queued":s.queued,
-        "accepted_backlog":if s.generation==s.state.generation {Some(s.queued.saturating_sub(s.state.received_sequence))} else {None},
+        "producer_generation":s.count_status.is_none().then_some(s.generation),"permit_ticket":s.permit,"producer_active":s.count_status.is_none().then_some(s.active),
+        "capture_mode":if s.count_status.is_some() { "polling_counts" } else { "records" },
+        "count_generation":s.count_status.as_ref().map(|v| v.generation),
+        "count_phase":s.count_status.as_ref().map(|v| format!("{:?}", v.phase)),
+        "count_error":s.count_status.as_ref().and_then(|v| v.error.as_deref()),
+        "count_observation":count.map(|p| serde_json::json!({"generation":p.count.generation,"segment":p.count.segment,"sequence":p.count.sequence,"ticks":p.count.ticks,"frequency":p.count.frequency,"paused_ticks":p.count.paused_ticks,"total":p.count.total,"motion":p.count.motion,"age_ms":p.observed.elapsed().as_secs_f64()*1000.0})),
+        "count_reports_per_second":count_rates.map(|r| r.0),"count_motion_per_second":count_rates.map(|r| r.1),
+        "producer_captured":s.count_status.is_none().then_some(s.captured),"producer_queued":s.count_status.is_none().then_some(s.queued),
+        "accepted_backlog":if s.count_status.is_none() && s.generation==s.state.generation {Some(s.queued.saturating_sub(s.state.received_sequence))} else {None},
         "mouse_rim_input":d.foreground,"mouse_rim_inputsink":d.background,"mouse_other":d.other,
         "selected_rim_input":d.selected_foreground,"selected_rim_inputsink":d.selected_background,
         "selected_other":d.selected_other,"selected_delivery_per_second":rates.map(|r|r.0),
@@ -285,7 +331,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(lines[0]["source"], "controlled replay");
-        assert_eq!(lines[0]["schema_version"], 2);
+        assert_eq!(lines[0]["schema_version"], 3);
         assert_eq!(lines.last().unwrap()["final_sample"], true);
         assert_eq!(lines.last().unwrap()["producer_active"], false);
         assert_eq!(lines.last().unwrap()["ui_active"], true);
@@ -294,5 +340,42 @@ mod tests {
         assert_eq!(lines.last().unwrap()["ui_observation_version"], 2);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+    #[test]
+    fn polling_diagnostics_do_not_describe_counts_as_ingested_records() {
+        let mut backend = Backend::spawn_in_process(true).unwrap();
+        backend.set_capture_permitted(true);
+        backend
+            .enqueue_polling(clicksync_capture::polling::Command::Start {
+                generation: 1,
+                device: 1,
+                source: clicksync_core::protocol::CaptureSource::Replay {
+                    records_per_device: 10,
+                    reports_per_second: 1000,
+                    real_time: false,
+                },
+            })
+            .unwrap()
+            .recv_timeout(IO_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        let sample = Sample::read(
+            &backend.state,
+            backend.local_shared.as_ref().unwrap(),
+            UiObservation {
+                window_id: 1,
+                flags: 3,
+            },
+            Instant::now(),
+        );
+        let mut bytes = Vec::new();
+        write_sample(&mut bytes, &sample, None, false).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["capture_mode"], "polling_counts");
+        assert!(value["ingested_per_second"].is_null());
+        assert!(value["accepted_backlog"].is_null());
+        assert!(value["producer_queued"].is_null());
+        assert_eq!(value["count_generation"], 1);
+        backend.shutdown().unwrap();
     }
 }

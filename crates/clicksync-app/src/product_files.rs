@@ -3,9 +3,9 @@ use clicksync_core::{SessionConfig, SessionSnapshot, SharedByteBudget};
 use serde::Serialize;
 use std::{
     fs::{File, OpenOptions},
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Write, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -65,17 +65,55 @@ pub enum FileResult {
 }
 
 pub struct FileWorker {
-    sender: Option<mpsc::SyncSender<FileRequest>>,
+    sender: Option<mpsc::SyncSender<(FileRequest, Arc<FileProgress>)>>,
     receiver: mpsc::Receiver<Result<FileResult, String>>,
     thread: Option<JoinHandle<()>>,
+    progress: Mutex<Arc<FileProgress>>,
+    inflight: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+pub struct FileProgress {
+    cancelled: std::sync::atomic::AtomicBool,
+    bytes_read: std::sync::atomic::AtomicU64,
+    total_bytes: std::sync::atomic::AtomicU64,
+}
+impl FileProgress {
+    pub fn bytes(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Acquire;
+        (self.bytes_read.load(Acquire), self.total_bytes.load(Acquire))
+    }
+    pub fn cancel(&self) { self.cancelled.store(true, std::sync::atomic::Ordering::Release); }
+    fn check(&self) -> std::io::Result<()> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            Err(std::io::Error::other("file operation cancelled"))
+        } else { Ok(()) }
+    }
+}
+
+struct ImportReader<R> { inner: R, progress: Arc<FileProgress> }
+impl<R: Read> Read for ImportReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.progress.check()?;
+        let count = self.inner.read(buffer)?;
+        self.progress.bytes_read.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(count)
+    }
+}
+impl<R: Seek> Seek for ImportReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.progress.check()?;
+        self.inner.seek(position)
+    }
 }
 impl FileWorker {
     pub fn spawn() -> Self {
         let (sender, requests) = mpsc::sync_channel(1);
         let (results, receiver) = mpsc::sync_channel(1);
+        let progress = Arc::new(FileProgress::default());
         let thread = thread::spawn(move || {
-            while let Ok(request) = requests.recv() {
-                let result = execute(request);
+            while let Ok((request, progress)) = requests.recv() {
+                let result = execute_with_progress(request, progress);
                 if results.send(result).is_err() {
                     break;
                 }
@@ -85,17 +123,36 @@ impl FileWorker {
             sender: Some(sender),
             receiver,
             thread: Some(thread),
+            progress: Mutex::new(progress),
+            inflight: std::sync::atomic::AtomicBool::new(false),
         }
     }
     pub fn submit(&self, request: FileRequest) -> Result<(), String> {
-        self.sender
-            .as_ref()
-            .ok_or("file worker closed")?
-            .try_send(request)
-            .map_err(|e| e.to_string())
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let sender = self.sender.as_ref().ok_or("file worker closed")?;
+        self.inflight.compare_exchange(false, true, AcqRel, Acquire)
+            .map_err(|_| "file worker busy")?;
+        let progress = Arc::new(FileProgress::default());
+        if let Err(error) = sender.try_send((request, progress.clone())) {
+            self.inflight.store(false, Release);
+            return Err(error.to_string());
+        }
+        *self.progress.lock().expect("file progress") = progress;
+        Ok(())
     }
     pub fn take(&self) -> Option<Result<FileResult, String>> {
-        self.receiver.try_recv().ok()
+        let result = self.receiver.try_recv().ok()?;
+        // Cancellation also wins after parsing completed but before the UI
+        // consumes the result. Never replace the session with a cancelled import.
+        let result = if matches!(&result,
+            Ok(FileResult::ImportedAnalysis { .. } | FileResult::Duplicate { .. })) {
+            self.progress().check().map_err(|error| error.to_string()).and(result)
+        } else { result };
+        self.inflight.store(false, std::sync::atomic::Ordering::Release);
+        Some(result)
+    }
+    pub fn progress(&self) -> Arc<FileProgress> {
+        self.progress.lock().expect("file progress").clone()
     }
     /// Finish fixed-input operations and the latest unsaved preference value.
     pub fn finish(&mut self, settings: Option<Settings>) -> Result<(), String> {
@@ -103,7 +160,7 @@ impl FileWorker {
         if let Some(settings) = settings
             && let Some(sender) = &self.sender
         {
-            let mut request = FileRequest::Settings(settings);
+            let mut request = (FileRequest::Settings(settings), Arc::new(FileProgress::default()));
             loop {
                 match sender.try_send(request) {
                     Ok(()) => break,
@@ -148,6 +205,9 @@ impl Drop for FileWorker {
     }
 }
 pub fn execute(request: FileRequest) -> Result<FileResult, String> {
+    execute_with_progress(request, Arc::new(FileProgress::default()))
+}
+fn execute_with_progress(request: FileRequest, progress: Arc<FileProgress>) -> Result<FileResult, String> {
     match request {
         FileRequest::ConvertRange {
             snapshots,
@@ -168,25 +228,36 @@ pub fn execute(request: FileRequest) -> Result<FileResult, String> {
             budget,
             existing,
         } => {
-            let imported = clicksync_core::exchange::import_reader(
-                BufReader::new(File::open(path).map_err(|error| error.to_string())?),
+            let file = File::open(path).map_err(|error| error.to_string())?;
+            // The existing importer reads two passes. Count I/O, not parsed rows.
+            let total = file.metadata().map_err(|e| e.to_string())?.len().saturating_mul(2);
+            progress.total_bytes.store(total, std::sync::atomic::Ordering::Release);
+            let imported = clicksync_core::exchange::import_reader_with_limits(
+                BufReader::with_capacity(65536, ImportReader { inner: file, progress: progress.clone() }),
                 SessionConfig::default(),
                 budget,
+                clicksync_core::exchange::ImportLimits { max_bytes: 4 * 1024 * 1024 * 1024 },
             )
             .map_err(|error| error.to_string())?;
+            progress.check().map_err(|e| e.to_string())?;
             let snapshot = Arc::new(imported.snapshot);
             let cpi = imported.effective_cpi;
-            if existing.iter().any(|(previous, previous_cpi)| {
-                crate::product::performance_analysis::same_group(
+            for (previous, previous_cpi) in &existing {
+                if crate::product::performance_analysis::same_group_cancellable(
                     &snapshot,
                     cpi,
                     previous,
                     *previous_cpi,
-                )
-            }) {
-                return Ok(FileResult::Duplicate { operation });
+                    || progress.check(),
+                ).map_err(|error| error.to_string())? {
+                    progress.check().map_err(|error| error.to_string())?;
+                    return Ok(FileResult::Duplicate { operation });
+                }
             }
-            let identity = crate::product::performance_analysis::group_identity(&snapshot, cpi);
+            let identity = crate::product::performance_analysis::group_identity_cancellable(
+                &snapshot, cpi, || progress.check(),
+            ).map_err(|error| error.to_string())?;
+            progress.check().map_err(|error| error.to_string())?;
             Ok(FileResult::ImportedAnalysis {
                 group: crate::product::performance_analysis::Group {
                     key: 0,
@@ -220,79 +291,19 @@ pub fn execute(request: FileRequest) -> Result<FileResult, String> {
             Ok(FileResult::Saved(path))
         }
         FileRequest::Query { result, key, range } => {
-            let _reservation = result
-                .byte_budget
-                .as_ref()
-                .map(|budget| {
-                    let count = result
-                        .snapshot(key)?
-                        .event_count()
-                        .max(4096)
-                        .checked_next_power_of_two()
-                        .ok_or("query capacity overflow")?;
-                    let unit = std::mem::size_of::<clicksync_core::SessionEvent>() * 2
-                        + std::mem::size_of::<clicksync_chart::Sample>() * 12
-                        + 512;
-                    let bytes = count.checked_mul(unit).ok_or("query capacity overflow")?;
-                    budget.try_reserve(bytes).map_err(|error| error.to_string())
-                })
-                .transpose()?;
-            let mut query = result.query(key, range.clone())?;
-            let parameters = result.request.parameters_for(key);
-            let selected_range = result
-                .request
-                .analysis
-                .as_ref()
-                .and_then(|analysis| analysis.range);
-            crate::product::performance_analysis::filter_query(
-                &mut query,
-                selected_range,
-                parameters.time_basis,
-                result.snapshot(key)?.timestamp_frequency(),
-            );
-            let (distribution, residual_distribution) =
-                if let Some(mut secondary) = result.query_secondary(key, range.clone())? {
-                    crate::product::performance_analysis::filter_query(
-                        &mut secondary,
-                        selected_range,
-                        parameters.time_basis,
-                        result.snapshot(key)?.timestamp_frequency(),
-                    );
-                    let mut secondary_parameters = parameters.clone();
-                    secondary_parameters.metric = result.request.secondary_metric.unwrap();
-                    (
-                        clicksync_chart::analysis::statistics::summarize_pair(
-                            &query,
-                            &secondary,
-                            &parameters,
-                        ),
-                        clicksync_chart::analysis::statistics::residual_distribution_pair(
-                            &query,
-                            &secondary,
-                            &parameters,
-                            &secondary_parameters,
-                        ),
-                    )
-                } else {
-                    (
-                        clicksync_chart::analysis::statistics::summarize(&query, &parameters),
-                        clicksync_chart::analysis::statistics::residual_distribution(
-                            &query,
-                            &parameters,
-                        ),
-                    )
-                };
+            let summary = result.query_summary(key, range.clone(), &|| progress.check().is_err())?;
+            let snapshot = result.snapshot(key)?;
             Ok(FileResult::Query(QuerySummary {
                 request_id: result.request.id,
                 key,
-                generation: query.data_version.generation,
-                end: query.data_version.end,
+                generation: snapshot.generation(),
+                end: snapshot.event_count(),
                 range,
-                record_count: query.records.len(),
-                distribution,
-                residual_distribution,
-                sum_x: query.records.iter().map(|e| e.delta_x as i64).sum(),
-                sum_y: query.records.iter().map(|e| e.delta_y as i64).sum(),
+                record_count: summary.record_count,
+                distribution: summary.distribution,
+                residual_distribution: summary.residual_distribution,
+                sum_x: summary.sum_x,
+                sum_y: summary.sum_y,
             }))
         }
     }
@@ -371,4 +382,49 @@ fn utc_now() -> String {
         time.wSecond,
         time.wMilliseconds
     )
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn rejected_submit_does_not_reset_active_cancel_or_progress() {
+        let worker = FileWorker::spawn();
+        let request = || FileRequest::ConvertRange {
+            snapshots: Vec::new(), range: (0.0, 1.0), logical: true, operation: 1,
+        };
+        worker.submit(request()).unwrap();
+        let first = worker.progress();
+        first.bytes_read.store(123, Ordering::Release);
+        first.cancel();
+        assert!(worker.submit(request()).is_err());
+        assert!(Arc::ptr_eq(&first, &worker.progress()));
+        assert_eq!(first.bytes().0, 123);
+        assert!(first.check().is_err());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while worker.take().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        worker.submit(request()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &worker.progress()));
+        assert!(worker.progress().check().is_ok());
+    }
+
+    #[test]
+    fn cancellation_after_worker_completion_still_blocks_import_commit() {
+        let (sender, _) = mpsc::sync_channel(1);
+        let (results, receiver) = mpsc::sync_channel(1);
+        let progress = Arc::new(FileProgress::default());
+        let worker = FileWorker {
+            sender: Some(sender), receiver, thread: None,
+            progress: Mutex::new(progress.clone()),
+            inflight: std::sync::atomic::AtomicBool::new(true),
+        };
+        results.send(Ok(FileResult::Duplicate { operation: 1 })).unwrap();
+        progress.cancel();
+        assert!(worker.take().unwrap().is_err());
+    }
 }

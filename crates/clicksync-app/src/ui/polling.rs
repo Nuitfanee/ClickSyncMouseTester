@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::{AppStatus, CapturePhase, SessionPrefix};
+use crate::backend::{CapturePhase, polling::ControlView};
 use crate::product::polling_stream::Frame;
 use clicksync_chart::analysis::polling::{PollingMetrics, PollingMode, RateStatus};
 use std::time::Instant;
@@ -15,12 +15,12 @@ enum Status {
     Ready,
     Measuring,
     Paused,
+    Clearing,
     Cleared,
     NeedDevice,
     Disconnected,
     Reconnected,
     NoDevices,
-    Refreshed,
     Incomplete,
 }
 
@@ -66,14 +66,26 @@ impl Feedback {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanFeedback {
+    Idle,
+    Scanning,
+    Complete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ControlPresentation {
+    status: Status,
+    measuring: bool,
+    session_actions: bool,
+    scan: ScanFeedback,
+}
+
 #[derive(PartialEq)]
 struct ContentKey {
     dark: bool,
     english: bool,
-    status: Status,
-    pending: bool,
-    locked: bool,
-    has_session: bool,
+    controls: ControlPresentation,
     device_menu: bool,
     selected: Option<u32>,
     current: String,
@@ -104,12 +116,9 @@ impl Render for Content {
 pub(super) struct PollingPage {
     #[cfg(feature = "ui-restoration-probe")]
     pub capture_source: Option<clicksync_core::protocol::CaptureSource>,
-    #[cfg(feature = "ui-restoration-probe")]
-    replay_clock: Option<(u64, Instant, f64)>,
     pub session_device: Option<u32>,
     status: Status,
-    refreshed_until: Option<Instant>,
-    status_motion: Feedback,
+    scan_feedback_until: Option<Instant>,
     history_present: bool,
     chart: Option<gpui::Entity<history::HistoryChart>>,
     readout: Option<gpui::Entity<readout::Readout>>,
@@ -122,7 +131,6 @@ pub(super) struct PollingPage {
     revision: u64,
     quality: RateStatus,
     clearing_since: Option<Instant>,
-    pause_ms: Option<f64>,
     pub history_bounds: Arc<Mutex<[f32; 4]>>,
     pub readout_bounds: Arc<Mutex<[f32; 4]>>,
 }
@@ -132,12 +140,9 @@ impl Default for PollingPage {
         Self {
             #[cfg(feature = "ui-restoration-probe")]
             capture_source: None,
-            #[cfg(feature = "ui-restoration-probe")]
-            replay_clock: None,
             session_device: None,
             status: Status::Ready,
-            refreshed_until: None,
-            status_motion: Feedback::new(1.0),
+            scan_feedback_until: None,
             history_present: false,
             chart: None,
             readout: None,
@@ -150,7 +155,6 @@ impl Default for PollingPage {
             revision: 0,
             quality: RateStatus::WarmingUp,
             clearing_since: None,
-            pause_ms: None,
             history_bounds: Arc::new(Mutex::new([0.0; 4])),
             readout_bounds: Arc::new(Mutex::new([0.0; 4])),
         }
@@ -177,35 +181,42 @@ impl PollingPage {
     pub fn has_session(&self) -> bool {
         self.session_device.is_some()
     }
-    pub fn domain_now(&mut self, prefix: &SessionPrefix) -> f64 {
-        #[cfg(feature = "ui-restoration-probe")]
-        if self.capture_source.is_some() {
-            let now = Instant::now();
-            let time = prefix.datasets.first().map_or(100.0, |(_, snapshot)| {
-                snapshot
-                    .event_at(snapshot.event_count().saturating_sub(1))
-                    .map_or(100.0, |event| {
-                        event.raw_capture_ticks as f64 * 1000.0
-                            / snapshot.timestamp_frequency() as f64
-                    })
-            });
-            if self
-                .replay_clock
-                .is_none_or(|(sequence, _, _)| sequence != prefix.received_sequence)
-            {
-                self.replay_clock = Some((prefix.received_sequence, now, time));
-            }
-            let (_, started, time) = self.replay_clock.unwrap();
-            return time
-                + if prefix.phase == CapturePhase::Collecting {
-                    now.duration_since(started).as_secs_f64() * 1000.0
-                } else {
-                    0.0
-                };
+
+    fn controls(&self, locked: bool, pending: Option<&str>) -> ControlPresentation {
+        let clearing = self.is_clearing();
+        let status = if clearing {
+            Status::Clearing
+        } else {
+            self.status
+        };
+        // Releasing the cursor is immediate; change the measuring controls
+        // together with the published pause, not with the temporary busy flag.
+        let measuring =
+            locked || (status == Status::Measuring && matches!(pending, Some("pause" | "stop")));
+        let scan = if pending == Some("discover") {
+            ScanFeedback::Scanning
+        } else if self.scan_feedback_until.is_some() {
+            ScanFeedback::Complete
+        } else {
+            ScanFeedback::Idle
+        };
+        ControlPresentation {
+            status,
+            measuring,
+            session_actions: !clearing && self.has_session(),
+            scan,
         }
-        let _ = prefix;
-        crate::capture_lock::now_ms()
     }
+
+    pub(super) fn expire_scan_feedback(&mut self, now: Instant) -> bool {
+        if self.scan_feedback_until.is_some_and(|end| now >= end) {
+            self.scan_feedback_until = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn accept_metrics(
         &mut self,
         metrics: &PollingMetrics,
@@ -259,11 +270,13 @@ impl PollingPage {
         let content = self.content.take();
         let readout = self.readout.take();
         let revision = self.revision;
+        let scan_feedback_until = self.scan_feedback_until;
         *self = Self::default();
         self.chart = chart;
         self.content = content;
         self.readout = readout;
         self.revision = revision;
+        self.scan_feedback_until = scan_feedback_until;
         self.set_status(Status::Cleared);
         true
     }
@@ -273,8 +286,6 @@ impl PollingPage {
             return false;
         }
         self.status = status;
-        self.status_motion = Feedback::new(0.45);
-        self.status_motion.animate(1.0, 0.14, Instant::now());
         true
     }
 }
@@ -385,14 +396,19 @@ impl GpuiHost {
             self.polling.set_status(Status::NeedDevice);
             return;
         };
-        let resume = self.polling.session_device == Some(device)
-            && self.runtime.borrow().status().is_some_and(|status| {
-                status.phase == CapturePhase::Paused && !capture_incomplete(&status)
-            });
+        let resume =
+            !self.polling.is_clearing()
+                && self.polling.session_device == Some(device)
+                && self.runtime.borrow().control_view().is_some_and(|status| {
+                    status.phase == CapturePhase::Paused && !status.incomplete()
+                });
         self.capture_command(if resume { "resume" } else { "start" });
     }
     pub(super) fn polling_end(&mut self) {
-        if !self.polling.has_session() || self.runtime.borrow().pending_action().is_some() {
+        if !self.polling.has_session()
+            || self.polling.is_clearing()
+            || self.runtime.borrow().pending_action().is_some()
+        {
             return;
         }
         self.capture_command("reset");
@@ -413,6 +429,7 @@ impl GpuiHost {
         if self.lock.locked() || self.runtime.borrow().pending_action().is_some() {
             return;
         }
+        self.polling.scan_feedback_until = None;
         if let Err(error) = self.runtime.borrow_mut().enqueue_control(
             self.receiver,
             "discover",
@@ -421,11 +438,15 @@ impl GpuiHost {
             self.control_error = Some(error);
         }
     }
-    pub(super) fn update_polling_status(&mut self, status: &AppStatus) -> bool {
+    pub(super) fn update_polling_status(
+        &mut self,
+        status: &ControlView,
+        devices: &[clicksync_core::protocol::DeviceDescriptor],
+    ) -> bool {
         let missing = self
             .selected
             .first()
-            .is_some_and(|key| !status.devices.iter().any(|device| device.key == *key));
+            .is_some_and(|key| !devices.iter().any(|device| device.key == *key));
         if missing {
             self.selected.clear();
             self.selection_initialized = true;
@@ -445,7 +466,7 @@ impl GpuiHost {
             } else {
                 Status::NeedDevice
             }
-        } else if self.polling.has_session() && capture_incomplete(status) {
+        } else if self.polling.has_session() && status.incomplete() {
             if status.capture_fault == Some(crate::backend::CaptureFault::DeviceDisconnected) {
                 Status::Reconnected
             } else {
@@ -455,12 +476,6 @@ impl GpuiHost {
             Status::NoDevices
         } else if status.phase == CapturePhase::Collecting {
             Status::Measuring
-        } else if self
-            .polling
-            .refreshed_until
-            .is_some_and(|end| Instant::now() < end)
-        {
-            Status::Refreshed
         } else if self.polling.has_session() {
             Status::Paused
         } else if self.polling.status == Status::Cleared {
@@ -474,36 +489,25 @@ impl GpuiHost {
     }
 
     pub(super) fn polling_discovered(&mut self) {
-        self.polling.refreshed_until = Some(Instant::now() + Duration::from_millis(1200));
-        self.polling.set_status(Status::Refreshed);
+        self.polling.scan_feedback_until = Some(Instant::now() + Duration::from_millis(1200));
     }
 
     pub(super) fn polling_control(&mut self, action: &str) {
         self.polling.revision += 1;
         match action {
             "start" => {
-                self.polling.pause_ms = None;
                 self.polling.session_device = self.selected.first().copied();
                 self.polling.frame = None;
                 self.polling.current_text = "--".into();
                 self.polling.empty_text = "--".into();
                 self.polling.quality = RateStatus::WarmingUp;
                 self.polling.displayed_at = None;
-                self.polling.refreshed_until = None;
+                self.polling.scan_feedback_until = None;
                 self.polling.clearing_since = None;
             }
             "resume" => {
                 self.polling.quality = RateStatus::WarmingUp;
                 self.polling.displayed_at = None;
-            }
-            "pause" | "stop" => {
-                let prefix = self
-                    .runtime
-                    .borrow()
-                    .backend
-                    .as_ref()
-                    .and_then(|b| b.latest_prefix());
-                self.polling.pause_ms = prefix.as_ref().map(|p| self.polling.domain_now(p));
             }
             "reset" => {
                 self.polling.clearing_since = Some(Instant::now());
@@ -514,18 +518,15 @@ impl GpuiHost {
         }
     }
 
-    pub(super) fn accept_polling_sample(&mut self) -> bool {
+    pub(super) fn accept_polling_sample(&mut self, generation: u64) -> bool {
         if !self.lock.locked() || self.polling.clearing_since.is_some() {
             return false;
         }
         let frame = self.runtime.borrow().polling_stream.reader().latest();
-        let generation = self.runtime.borrow().status().map(|s| s.generation);
         let Some(frame) = frame.filter(|frame| {
             frame.revision == self.polling.revision
-                && generation.is_some_and(|g| {
-                    g >= self.page_generation
-                        && frame.belongs_to(self.receiver.0, g, self.domain_reset)
-                })
+                && generation >= self.page_generation
+                && frame.belongs_to(self.receiver.0, generation, self.domain_reset)
         }) else {
             return false;
         };
@@ -542,7 +543,7 @@ impl GpuiHost {
         if self.polling.frame.as_ref().is_some_and(|old| {
             Arc::ptr_eq(old, &frame)
                 || (old.identity() == frame.identity()
-                    && frame.received_sequence < old.received_sequence)
+                    && frame.source_sequence < old.source_sequence)
         }) {
             return false;
         }
@@ -584,10 +585,9 @@ impl GpuiHost {
         let key = ContentKey {
             dark: self.settings.dark,
             english: self.settings.english,
-            status: self.polling.status,
-            pending: self.runtime.borrow().pending_action().is_some(),
-            locked: self.lock.locked(),
-            has_session: self.polling.has_session(),
+            controls: self
+                .polling
+                .controls(self.lock.locked(), self.runtime.borrow().pending_action()),
             device_menu: self.device_menu,
             selected: self.selected.first().copied(),
             current: self.polling.current_text.clone(),
@@ -696,15 +696,12 @@ impl GpuiHost {
     ) -> gpui::Stateful<gpui::Div> {
         let palette = design::Palette::for_theme(self.settings.dark);
         let typography = design::Typography::for_language(self.settings.english);
-        let now = Instant::now();
-        let (status_alpha, status_moving) = self.polling.status_motion.sample(now);
-        if status_moving {
-            window.request_animation_frame();
-        }
-        let pending = self.runtime.borrow().pending_action().is_some();
-        let locked = self.lock.locked();
+        let controls = self
+            .polling
+            .controls(self.lock.locked(), self.runtime.borrow().pending_action());
+        let enabled = !controls.measuring;
+        let data_opacity = self.polling.clear_opacity(Instant::now());
         let has_session = self.polling.has_session();
-        let enabled = !locked && !pending;
         let frame = self.polling.frame.as_ref().filter(|_| has_session);
         let metrics = frame.map(|frame| &frame.metrics);
         let density = ((f32::from(window.viewport_size().height) - 300.0) / 640.0).clamp(0.68, 1.0);
@@ -719,7 +716,7 @@ impl GpuiHost {
                 .visible_width())
             / 2.0
             + px(14.0);
-        let (pill, notes) = match self.polling.status {
+        let (pill, notes) = match controls.status {
             Status::Incomplete => (
                 self.text("数据不完整", "Incomplete data"),
                 self.text(
@@ -781,6 +778,10 @@ impl GpuiHost {
                     "Readings and trace are saved. Resume to add more reports.",
                 ),
             ),
+            Status::Clearing => (
+                self.text("正在清空", "Clearing"),
+                self.text("正在清空读数与曲线。", "Clearing the readings and trace."),
+            ),
             Status::Cleared => (
                 self.text("已清空", "Cleared"),
                 self.text(
@@ -815,13 +816,6 @@ impl GpuiHost {
                         "Select a mouse to start testing.",
                     )
                 },
-            ),
-            Status::Refreshed => (
-                self.text("设备已刷新", "Devices refreshed"),
-                self.text(
-                    "设备列表已更新，可以开始测试。",
-                    "Device list updated. Ready to start testing.",
-                ),
             ),
             Status::Ready => (
                 self.text("准备就绪", "Ready"),
@@ -875,6 +869,7 @@ impl GpuiHost {
                             .font_family(design::DISPLAY_FONT)
                             .text_size(px(30.0))
                             .line_height(px(38.0))
+                            .opacity(data_opacity)
                             .child(value),
                     ),
             );
@@ -910,14 +905,15 @@ impl GpuiHost {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .opacity(status_alpha)
                             .text_size(px(13.0))
                             .text_color(rgb(palette.muted))
-                            .child(div().size(px(6.0)).rounded_full().bg(rgb(if locked {
-                                palette.accent
-                            } else {
-                                palette.hairline
-                            })))
+                            .child(div().size(px(6.0)).rounded_full().bg(rgb(
+                                if controls.measuring {
+                                    palette.accent
+                                } else {
+                                    palette.hairline
+                                },
+                            )))
                             .child(pill),
                     ),
             )
@@ -1000,6 +996,7 @@ impl GpuiHost {
             palette,
             self.settings.english,
             enabled,
+            self.device_menu,
             &anchor,
         )
         .text_size(px(18.0))
@@ -1029,7 +1026,6 @@ impl GpuiHost {
                         palette,
                         self.settings.english,
                     )
-                    .border_0()
                     .on_click(cx.listener(move |host, _, _, cx| {
                         cx.stop_propagation();
                         host.polling_select(key);
@@ -1045,11 +1041,11 @@ impl GpuiHost {
             }
             selector = selector.child(gpui::deferred(menu).with_priority(1));
         }
-        let primary_text = if locked {
+        let primary_text = if controls.measuring {
             self.text("正在测试", "TESTING")
-        } else if has_session
+        } else if controls.session_actions
             && matches!(
-                self.polling.status,
+                controls.status,
                 Status::Incomplete
                     | Status::Disconnected
                     | Status::Reconnected
@@ -1057,7 +1053,9 @@ impl GpuiHost {
             )
         {
             self.text("重新测试", "START NEW TEST")
-        } else if has_session && self.polling.session_device == self.selected.first().copied() {
+        } else if controls.session_actions
+            && self.polling.session_device == self.selected.first().copied()
+        {
             self.text("继续测试", "RESUME TEST")
         } else {
             self.text("开始测试", "START TEST")
@@ -1084,7 +1082,7 @@ impl GpuiHost {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(locked, |button| button.opacity(0.55))
+                .when(controls.measuring, |button| button.opacity(0.55))
                 .on_click(cx.listener(|host, _, _, cx| {
                     host.polling_primary();
                     cx.notify();
@@ -1097,7 +1095,6 @@ impl GpuiHost {
                     .text_size(px(14.0))
                     .line_height(px(22.0))
                     .text_color(rgb(palette.muted))
-                    .opacity(status_alpha)
                     .child(notes),
             )
             .when_some(
@@ -1145,7 +1142,11 @@ impl GpuiHost {
                                     .text_color(rgb(palette.accent))
                                     .child("+"),
                             )
-                            .child(self.text("重新扫描", "Scan devices"))
+                            .child(match controls.scan {
+                                ScanFeedback::Idle => self.text("重新扫描", "Scan devices"),
+                                ScanFeedback::Scanning => self.text("正在扫描…", "Scanning…"),
+                                ScanFeedback::Complete => self.text("扫描完成", "Scan complete"),
+                            })
                             .on_click(cx.listener(|host, _, _, cx| {
                                 host.refresh_polling_devices();
                                 cx.notify();
@@ -1163,18 +1164,18 @@ impl GpuiHost {
                             .justify_end()
                             .gap(px(8.0))
                             .text_size(px(14.0))
-                            .text_color(rgb(if has_session && !pending {
+                            .text_color(rgb(if controls.session_actions {
                                 palette.text
                             } else {
                                 palette.muted
                             }))
-                            .when(has_session && !pending, |action| {
+                            .when(controls.session_actions, |action| {
                                 action
                                     .cursor_pointer()
                                     .hover(move |style| style.text_color(rgb(palette.accent)))
                                     .active(|style| style.opacity(0.65))
                             })
-                            .when(!has_session || pending, |action| action.opacity(0.4))
+                            .when(!controls.session_actions, |action| action.opacity(0.4))
                             .child(
                                 div()
                                     .font_family(design::DISPLAY_FONT)
@@ -1291,7 +1292,7 @@ impl GpuiHost {
                     cx.listener(|host, event, window, cx| host.keyboard(event, window, cx)),
                 )
             })
-            .child(left.opacity(self.polling.clear_opacity(Instant::now())))
+            .child(left)
             .child(rail)
     }
 }

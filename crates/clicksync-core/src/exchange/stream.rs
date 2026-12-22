@@ -5,6 +5,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 pub const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ImportLimits {
+    pub max_bytes: u64,
+}
+impl Default for ImportLimits {
+    fn default() -> Self { Self { max_bytes: MAX_IMPORT_BYTES } }
+}
 pub struct ImportedSession {
     pub snapshot: SessionSnapshot,
     pub effective_cpi: Option<f64>,
@@ -23,14 +31,24 @@ struct Anchor {
     offset: u64,
 }
 pub fn import_reader(
+    reader: impl Read + Seek,
+    config: SessionConfig,
+    budget: Arc<crate::SharedByteBudget>,
+) -> Result<ImportedSession, ExchangeError> {
+    import_reader_with_limits(reader, config, budget, ImportLimits::default())
+}
+
+/// Explicit product policy; legacy callers retain the original 256 MiB limit.
+pub fn import_reader_with_limits(
     mut reader: impl Read + Seek,
     config: SessionConfig,
     budget: Arc<crate::SharedByteBudget>,
+    limits: ImportLimits,
 ) -> Result<ImportedSession, ExchangeError> {
     let size = reader
         .seek(SeekFrom::End(0))
         .map_err(serde_json::Error::io)?;
-    if size > MAX_IMPORT_BYTES {
+    if size > limits.max_bytes {
         return Err(ExchangeError::Invalid("file exceeds the import byte limit"));
     }
     reader.rewind().map_err(serde_json::Error::io)?;

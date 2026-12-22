@@ -766,7 +766,7 @@ impl Render for TextInput {
             .focus(|style| style.border_color(rgb(self.palette.accent)))
             .when(self.raised, |element| {
                 element
-                    .rounded(px(8.0))
+                    .rounded(super::design::radius(super::design::RADIUS_CONTROL))
                     .border_1()
                     .border_color(rgb(self.palette.hairline))
                     .bg(rgb(self.palette.panel))

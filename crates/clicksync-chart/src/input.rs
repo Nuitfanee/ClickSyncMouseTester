@@ -248,22 +248,36 @@ impl HistogramLayout {
             && self.maximum > self.minimum
     }
 
+    pub(crate) fn arithmetic_index(self, value: f64) -> usize {
+        let quotient = ((value - self.minimum) / self.width).floor();
+        (quotient as usize).min(self.bins - 1)
+    }
+
     pub(crate) fn index(self, value: f64) -> usize {
-        let index = ((value - self.minimum) / self.width).floor();
-        if index <= 0.0 {
-            0
-        } else if index >= self.bins as f64 {
-            self.bins - 1
+        let index = self.arithmetic_index(value);
+        // Subtraction/division can round an exact printed edge into its left
+        // neighbor. Compare to the same edges exported to rendering and picking.
+        if index + 1 < self.bins && value >= self.edge(index + 1) {
+            index + 1
+        } else if index > 0 && value < self.edge(index) {
+            index - 1
         } else {
-            index as usize
+            index
         }
+    }
+
+    pub(crate) fn edge(self, index: usize) -> f64 {
+        if index == self.bins { self.maximum } else { self.minimum + index as f64 * self.width }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HistogramPolicy {
     Fixed(HistogramLayout),
+    /// Fit equal-width bins to the entire observed span.
     Automatic,
+    /// Keep the main distribution legible, collecting isolated tails in the end bins.
+    Adaptive,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -335,11 +349,17 @@ pub enum ChartError {
     RegressedPrefix,
     ChangedPrefix,
     Finished,
+    AllocationFailed,
+    BudgetExceeded,
+    Cancelled,
 }
 
 impl fmt::Display for ChartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::BudgetExceeded => f.write_str("chart geometry budget exceeded"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 

@@ -68,8 +68,9 @@ A Windows mouse testing and analysis tool inspired by [MouseTester](https://gith
 
 ### Launch
 
-Supports **Windows x64**. Once you have a **v0.8.0 or newer** `.exe` release, double-click it to launch. See [Releases](https://github.com/Nuitfanee/ClickSyncMouseTester/releases) for published builds, or run from source.
-Use the top-left menu to switch features and the top-right controls to change language and theme.
+On **Windows x64**, download the `.exe` from [Releases](https://github.com/Nuitfanee/ClickSyncMouseTester/releases) and double-click it. Connect your mouse and choose a tool from the top-left menu. Use the top-right controls to switch language and theme. Keep ClickSync in the foreground while testing.
+
+[English user guide](docs/user-guide.md) · [简体中文使用手册](docs/user-guide.zh-CN.md)
 
 <details>
 <summary>Run from source</summary>
@@ -86,30 +87,33 @@ The Rust toolchain is pinned in `rust-toolchain.toml`.
 
 ### Mouse Performance Charts
 
-1. Choose **Single mouse** or **Compare two mice**, select the devices, enter each mouse's actual DPI, and click **Open charts**.
-2. Click the empty trajectory canvas or press `S` to start recording. Press `S` to pause or resume; use the toolbar to end or reset.
-3. Drag to pan and scroll to zoom. Use **Explore metrics** for detailed charts and selected-range statistics, and **Import & export** to save full JSON recordings or add comparison data.
+In **Mouse Performance**, choose **Single mouse** or **Compare two mice**, select the devices, and enter their current driver DPI. Choose **Trajectory overview**, then **Open charts**. Press `S` or click an empty plot to record. Press `S`, press `Esc`, or right-click to pause, then click a plot title for details. Save the full recording as JSON through **Import & export**. To open an existing recording, import it from setup without connecting a mouse.
+
+[Record a movement and read the plots](docs/user-guide.md#quick-start) · [Save and compare recordings](docs/user-guide.md#recordings)
 
 ### Report Rate Testing
 
-Select a mouse, click **Start test**, and keep moving it while watching the readout and history.
-Press `Esc` or right-click to pause, resume to collect more data, or choose **End & clear** to reset. This page measures motion reports with non-zero displacement.
+In **Report Rate**, select a mouse, choose **Start test**, and keep moving for a few seconds. The large Hz figure shows the recent motion report rate. Peak tier shows a rate the mouse sustained earlier in the test. Empty packets were received; they are not lost packets. Press `Esc` or right-click to pause.
+
+[Read the rate, peak and empty-packet share](docs/user-guide.md#report-rate)
 
 ### Sensitivity Matching
 
-1. Bind the **source mouse** and **target mouse** by activating each binding control and moving the corresponding mouse. Enter the target mouse's current DPI.
-2. Proceed to measurement, press `S` or click start, and wait for the preparation prompt to finish. Hold the mice firmly side by side, facing the same direction, and move them together about **10 cm to the right**.
-3. The measurement ends automatically. Apply the recommended DPI to the target mouse. Avoid sliding the mice against each other or rotating the pair during measurement.
+In **Sensitivity Match**, bind the reference and target mice and enter the target's current DPI. Start the measurement, wait for the prompt, then move both mice about **10 cm to the right** without rotating them. Apply the recommended DPI in the target mouse's driver.
+
+[Bind, measure and verify](docs/user-guide.md#sensitivity-match)
 
 ### Angle Calibration
 
-Set driver rotation to zero, disable angle snapping, and keep DPI fixed. Click the measurement area and make at least **30 valid strokes**, swiping naturally left and right with your usual grip.
-Inspect the mean correction angle, left/right difference, and stroke variation. Press `Esc` or right-click to pause; click to resume. Copy the angle, apply it using your driver's sign convention, then reset and measure again.
+For the first measurement, set driver rotation to zero, turn off angle snapping and keep DPI fixed. In **Angle Calibration**, click the measurement area and sweep left and right with your usual grip until the mean correction appears. After applying it in the driver, measure again with the new angle still enabled.
+
+[Read the correction and check repeatability](docs/user-guide.md#angle-calibration)
 
 ### Button, Wheel, and Key Detection
 
-Keep the window in the foreground, then press mouse buttons or scroll the wheel to view statistics.
-Click **Choose key** and press the key you want to test. Adjust mouse and custom-key double-click thresholds independently; use **Reset statistics** to start counting again.
+Open **Key Detection** to test mouse buttons or the wheel. To test a keyboard key, click **Choose key** and press and release that key once to select it. Subsequent presses and releases count toward its statistics.
+
+[Check double clicks and wheel direction](docs/user-guide.md#key-detection)
 
 ## License
 

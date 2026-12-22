@@ -5,7 +5,7 @@ use crate::session::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 mod stream;
-pub use stream::{ImportedSession, MAX_IMPORT_BYTES, export_writer, import_reader};
+pub use stream::{ImportedSession, ImportLimits, MAX_IMPORT_BYTES, export_writer, import_reader, import_reader_with_limits};
 
 const MINIMUM_SUPPORTED_FORMAT_VERSION: u32 = 4;
 const CURRENT_FORMAT_VERSION: u32 = 8;

@@ -739,7 +739,19 @@ impl CommandState {
             devices: directory,
             error,
         };
+        // Reporting stays on the control thread, including errors from first-motion activation.
+        report_priority_warning(shared);
         (acknowledgement, fatal)
+    }
+}
+
+pub(crate) fn report_priority_warning(shared: &CaptureShared) {
+    let priority_error = shared.priority_warning.swap(0, Ordering::AcqRel);
+    if priority_error != 0 {
+        eprintln!(
+            "Raw Input thread priority unchanged or restore failed: {}",
+            io::Error::from_raw_os_error(priority_error as i32)
+        );
     }
 }
 
@@ -765,9 +777,10 @@ pub(crate) fn device_directory(
 ) -> io::Result<Vec<DeviceDescriptor>> {
     let devices = devices
         .lock()
-        .map_err(|_| io::Error::other("capture device directory lock is poisoned"))?;
+        .map_err(|_| io::Error::other("capture device directory lock is poisoned"))?
+        .clone();
     validate_devices(&devices)?;
-    Ok(devices.clone())
+    Ok(devices)
 }
 
 fn validate_selection(keys: &[u32], devices: &[DeviceDescriptor]) -> io::Result<()> {
@@ -855,7 +868,7 @@ impl InputSource {
         })
     }
 
-    fn accepts(&self, source: &CaptureSource) -> bool {
+    pub(crate) fn accepts(&self, source: &CaptureSource) -> bool {
         matches!(
             (&self.service, source),
             (Service::RawInput(_), CaptureSource::RawInput)
@@ -909,7 +922,7 @@ pub(crate) struct ReplayConfig {
 }
 
 impl ReplayConfig {
-    fn from_source(source: &CaptureSource) -> io::Result<Option<Self>> {
+    pub(crate) fn from_source(source: &CaptureSource) -> io::Result<Option<Self>> {
         match *source {
             CaptureSource::RawInput => Ok(None),
             CaptureSource::Replay {
@@ -1050,6 +1063,7 @@ impl Drop for ReplayService {
 }
 
 struct ReplayState {
+    counts: crate::polling::Counter,
     producer: rtrb::Producer<CapturedRecord>,
     shared: Arc<CaptureShared>,
     config: Option<ReplayConfig>,
@@ -1066,6 +1080,8 @@ struct ReplayState {
     resumable: bool,
     schedule_origin: Instant,
     schedule_index: u64,
+    count_clock: Instant,
+    count_origin_ticks: u64,
     observation: Option<crate::observation::ArmedMotion>,
 }
 
@@ -1073,6 +1089,7 @@ impl ReplayState {
     fn new(producer: rtrb::Producer<CapturedRecord>, shared: Arc<CaptureShared>) -> Self {
         Self {
             producer,
+            counts: crate::polling::Counter::new(shared.clone()),
             shared,
             config: None,
             device_keys: [0; 2],
@@ -1088,6 +1105,8 @@ impl ReplayState {
             resumable: false,
             schedule_origin: Instant::now(),
             schedule_index: 0,
+            count_clock: Instant::now(),
+            count_origin_ticks: REPLAY_START_TICKS,
             observation: None,
         }
     }
@@ -1147,6 +1166,48 @@ impl ReplayState {
             self.observation = None;
         }
         match command {
+            InputCommand::Polling { command, ticket } => {
+                use crate::polling::Command;
+                if matches!(command, Command::Start { .. } | Command::Resume)
+                    && (self.shared.is_active() || self.counts.active())
+                {
+                    return Err(invalid("stop active capture before starting polling"));
+                }
+                let ticks = if matches!(command, Command::Start { .. }) {
+                    REPLAY_START_TICKS
+                } else {
+                    self.count_now()
+                };
+                if let Command::Start { device, .. } = &command {
+                    if !matches!(*device, 1 | 2) || config.is_none() {
+                        return Err(invalid("invalid replay polling source or device"));
+                    }
+                }
+                let ack = self
+                    .counts
+                    .control(&command, ticket, ticks, REPLAY_FREQUENCY)?;
+                if let Command::Start { device, .. } = &command {
+                    self.config = config;
+                    self.index = 0;
+                    self.device_keys[0] = *device;
+                    self.device_count = 1;
+                    self.device_slot = 0;
+                    self.ticks = ticks;
+                    self.count_clock = Instant::now();
+                }
+                if matches!(command, Command::Start { .. } | Command::Resume) {
+                    self.count_origin_ticks = ticks;
+                }
+                if matches!(command, Command::Start { .. } | Command::Resume) {
+                    self.rebase_schedule();
+                }
+                return Ok(InputAck {
+                    cutoff: 0,
+                    generation: ack.generation,
+                    ticks: ack.ticks,
+                    frequency: ack.frequency,
+                });
+            }
             InputCommand::Discover | InputCommand::RescanDevices => {}
             InputCommand::PollMotion => {
                 if self
@@ -1201,6 +1262,11 @@ impl ReplayState {
                 device_keys,
                 start_fresh,
             } => {
+                if self.counts.selected().is_some() {
+                    return Err(invalid(
+                        "retire count capture before starting record capture",
+                    ));
+                }
                 let config =
                     config.ok_or_else(|| invalid("replay Start requires a replay source"))?;
                 if device_keys.is_empty()
@@ -1241,6 +1307,9 @@ impl ReplayState {
             }
             InputCommand::Pause => self.seal(),
             InputCommand::Resume => {
+                if self.counts.selected().is_some() {
+                    return Err(invalid("record resume cannot resume a count session"));
+                }
                 if !self.can_resume() {
                     return Err(invalid("there is no complete replay session to resume"));
                 }
@@ -1248,6 +1317,14 @@ impl ReplayState {
                 self.shared.active.store(true, Ordering::Release);
             }
             InputCommand::Stop | InputCommand::Shutdown => {
+                if matches!(command, InputCommand::Shutdown) {
+                    self.counts.control(
+                        &crate::polling::Command::Stop,
+                        0,
+                        self.count_now(),
+                        REPLAY_FREQUENCY,
+                    )?;
+                }
                 self.seal();
                 self.resumable = false;
             }
@@ -1268,6 +1345,15 @@ impl ReplayState {
             frequency: REPLAY_FREQUENCY,
             generation: self.generation,
         })
+    }
+
+    fn count_now(&self) -> u64 {
+        if self.config.is_some_and(|c| c.real_time) {
+            REPLAY_START_TICKS
+                + (self.count_clock.elapsed().as_secs_f64() * REPLAY_FREQUENCY as f64) as u64
+        } else {
+            self.ticks
+        }
     }
 
     fn due_in(&self) -> Duration {
@@ -1292,6 +1378,18 @@ impl ReplayState {
         };
         if self.index >= config.records_per_device {
             self.seal();
+            return;
+        }
+        if self.counts.selected().is_some() {
+            self.ticks = self.count_origin_ticks
+                + (self.index - self.schedule_index) * REPLAY_FREQUENCY
+                    / u64::from(config.reports_per_second);
+            self.counts.report(
+                self.device_keys[0],
+                (self.index % 7) as i32 - 3,
+                (self.index % 5) as i32 - 2,
+            );
+            self.index += 1;
             return;
         }
         self.sequence += 1;
@@ -1422,11 +1520,24 @@ fn replay_loop(
                     observed: Instant::now(),
                 });
         }
+        if state.shared.polling.requested.load(Ordering::Acquire)
+            && state.counts.active()
+            && (state.due_in() > Duration::ZERO
+                || state
+                    .config
+                    .is_none_or(|c| state.index >= c.records_per_device))
+        {
+            let ticks = state.count_now();
+            state.counts.observe(ticks, REPLAY_FREQUENCY);
+        }
         let request = match requests.try_recv() {
             Ok(request) => Some(request),
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {
-                let active = state.shared.is_active() && state.config.is_some();
+                let active = (state.shared.is_active() || state.counts.active())
+                    && state
+                        .config
+                        .is_some_and(|config| state.index < config.records_per_device);
                 let delay = if active {
                     state.due_in()
                 } else {
@@ -1436,7 +1547,12 @@ fn replay_loop(
                     state.produce();
                     continue;
                 }
-                match requests.recv_timeout(delay.min(STATUS_INTERVAL)) {
+                let observation_interval = if state.counts.selected().is_some() {
+                    Duration::from_millis(8)
+                } else {
+                    STATUS_INTERVAL
+                };
+                match requests.recv_timeout(delay.min(observation_interval)) {
                     Ok(request) => Some(request),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1865,6 +1981,39 @@ mod tests {
         assert_eq!(allocations.count_total, 0);
         assert_eq!(allocations.bytes_total, 0);
         assert_eq!(state.shared.overflow.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn polling_replay_counts_without_heap_allocations_or_record_queue_writes() {
+        let (mut state, consumer) = replay(CAPTURE_QUEUE_RECORDS);
+        let ticket = state.shared.permit.ticket();
+        state
+            .apply(
+                InputCommand::Polling {
+                    command: crate::polling::Command::Start {
+                        generation: 1,
+                        device: 1,
+                        source: CaptureSource::Replay {
+                            records_per_device: 100_000,
+                            reports_per_second: 8000,
+                            real_time: false,
+                        },
+                    },
+                    ticket,
+                },
+                Some(configuration(100_000, 8000)),
+            )
+            .unwrap();
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..100_000 {
+                state.produce();
+            }
+        });
+        assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+        assert!(consumer.is_empty());
+        assert_eq!(state.shared.queued.load(Ordering::Acquire), 0);
+        state.counts.observe(state.ticks, REPLAY_FREQUENCY);
+        assert_eq!(state.shared.polling.latest().unwrap().count.total, 100_000);
     }
 
     #[test]

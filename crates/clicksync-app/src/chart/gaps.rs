@@ -1,4 +1,8 @@
-//! Shared marked intervals, visible-window sums, and a pruned drawing index.
+//! Time-interval statistics and spatial trajectory marks for a fixed recording.
+
+use crate::product::performance_analysis::MarkedGap;
+mod spatial;
+pub(crate) use spatial::Endpoint;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GapStatistics {
@@ -10,9 +14,12 @@ pub struct GapStatistics {
 pub struct GapIndex {
     starts: Vec<Gap>,
     ends: Vec<(f64, f64)>,
+    pub(crate) trajectory: spatial::SpatialIndex,
+    all_trajectory_when_filtered: Option<Vec<usize>>,
     _reservation: Option<clicksync_core::BudgetReservation>,
 }
 
+#[derive(Clone, Copy)]
 struct Gap {
     bounds: [f64; 2],
     duration_sum: f64,
@@ -20,40 +27,110 @@ struct Gap {
 }
 
 impl GapIndex {
+    #[cfg(test)]
     pub(super) fn new(
         gaps: Vec<[f64; 2]>,
         reservation: Option<clicksync_core::BudgetReservation>,
     ) -> Self {
-        let mut starts: Vec<_> = gaps
-            .into_iter()
-            .map(|bounds| Gap {
-                bounds,
-                duration_sum: bounds[1] - bounds[0],
-                max_end: bounds[1],
-            })
-            .collect();
+        let marked = gaps.into_iter().enumerate()
+            .map(|(source_index, bounds)| MarkedGap { bounds, source_index }).collect();
+        Self::try_time(marked, reservation, &|| false).unwrap()
+    }
+
+    pub(super) fn try_time(
+        gaps: Vec<MarkedGap>,
+        mut reservation: Option<clicksync_core::BudgetReservation>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        let check = || if cancelled() { Err("gap index cancelled".to_owned()) } else { Ok(()) };
+        check()?;
+        // Do not inherit the full temporary interval vector's spare capacity
+        // after filtering it down to a handful of actual gaps.
+        let mut starts = Vec::new();
+        starts.try_reserve_exact(gaps.len()).map_err(|e| e.to_string())?;
+        for chunk in gaps.chunks(1024) {
+            starts.extend(chunk.iter().map(|gap| Gap {
+                bounds: gap.bounds,
+                duration_sum: gap.bounds[1] - gap.bounds[0],
+                max_end: gap.bounds[1],
+            }));
+            check()?;
+        }
+        drop(gaps);
+        // Preserve equal-key ordering and therefore floating prefix sums from
+        // the existing index. These in-place sorts need no merge allocation.
+        check()?;
         starts.sort_unstable_by(|a, b| a.bounds[0].total_cmp(&b.bounds[0]));
-        let mut ends: Vec<_> = starts
-            .iter()
-            .map(|gap| (gap.bounds[1], gap.duration_sum))
-            .collect();
+        check()?;
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(starts.len()).map_err(|e| e.to_string())?;
+        for chunk in starts.chunks(1024) {
+            ends.extend(chunk.iter().map(|gap| (gap.bounds[1], gap.duration_sum)));
+            check()?;
+        }
+        check()?;
         ends.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        check()?;
         let mut total = 0.0;
-        for gap in &mut starts {
-            total += gap.duration_sum;
-            gap.duration_sum = total;
+        for chunk in starts.chunks_mut(1024) {
+            for gap in chunk {
+                total += gap.duration_sum;
+                gap.duration_sum = total;
+            }
+            check()?;
         }
         total = 0.0;
-        for (_, sum) in &mut ends {
-            total += *sum;
-            *sum = total;
+        for chunk in ends.chunks_mut(1024) {
+            for (_, sum) in chunk {
+                total += *sum;
+                *sum = total;
+            }
+            check()?;
         }
-        index_max_end(&mut starts);
-        Self {
+        index_max_end(&mut starts, cancelled)?;
+        check()?;
+        if let Some(lease) = &mut reservation {
+            let retained = starts.capacity() * std::mem::size_of::<Gap>()
+                + ends.capacity() * std::mem::size_of::<(f64, f64)>();
+            // Temporary interval/median buffers are gone; the index owns only
+            // its actual retained vectors, even if no gaps were found.
+            lease.shrink_to(retained);
+        }
+        Ok(Self {
             starts,
             ends,
             _reservation: reservation,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn try_trajectory(
+        snapshot: &clicksync_core::SessionSnapshot,
+        basis: clicksync_chart::TimeBasis,
+        range: Option<(f64, f64)>,
+        mut reservation: Option<clicksync_core::BudgetReservation>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        let steps = crate::product::performance_analysis::marked_trajectory_steps(
+            snapshot, basis, range, cancelled,
+        ).map_err(|error| error.to_string())?;
+        let trajectory = spatial::SpatialIndex::build(steps.selected, snapshot, cancelled)?;
+        if let Some(lease) = &mut reservation {
+            let full_bytes = steps.all_when_filtered.as_ref().map_or(0, |v| v.capacity() * size_of::<usize>());
+            lease.shrink_to(trajectory.retained_bytes() + full_bytes);
         }
+        Ok(Self { trajectory, all_trajectory_when_filtered: steps.all_when_filtered,
+            _reservation: reservation, ..Self::default() })
+    }
+
+    /// Original report indices ending marked trajectory segments, in ascending order.
+    pub fn trajectory_source_indices(&self) -> &[usize] {
+        self.trajectory.source_indices()
+    }
+
+    /// All candidates in the same recording, including steps outside this plot's time selection.
+    pub fn trajectory_all_source_indices(&self) -> &[usize] {
+        self.all_trajectory_when_filtered.as_deref().unwrap_or_else(|| self.trajectory_source_indices())
     }
 
     /// Count positive-width intersections, using each marked gap's full duration.
@@ -90,16 +167,31 @@ impl GapIndex {
 }
 
 // Midpoints form a balanced implicit tree, with no per-node allocation.
-fn index_max_end(gaps: &mut [Gap]) -> f64 {
+fn index_max_end(gaps: &mut [Gap], cancelled: &impl Fn() -> bool) -> Result<f64, String> {
     if gaps.is_empty() {
-        return f64::NEG_INFINITY;
+        return Ok(f64::NEG_INFINITY);
+    }
+    // A small subtree is one useful work unit. Do not poll at every node or
+    // empty child; large trees return to a checkpoint after each leaf subtree.
+    if gaps.len() <= 1024 {
+        let maximum = index_subtree(gaps);
+        return if cancelled() { Err("gap index cancelled".into()) } else { Ok(maximum) };
     }
     let middle = gaps.len() / 2;
     let (left, rest) = gaps.split_at_mut(middle);
     let (gap, right) = rest.split_first_mut().unwrap();
     gap.max_end = gap.bounds[1]
-        .max(index_max_end(left))
-        .max(index_max_end(right));
+        .max(index_max_end(left, cancelled)?)
+        .max(index_max_end(right, cancelled)?);
+    Ok(gap.max_end)
+}
+
+fn index_subtree(gaps: &mut [Gap]) -> f64 {
+    if gaps.is_empty() { return f64::NEG_INFINITY; }
+    let middle = gaps.len() / 2;
+    let (left, rest) = gaps.split_at_mut(middle);
+    let (gap, right) = rest.split_first_mut().unwrap();
+    gap.max_end = gap.bounds[1].max(index_subtree(left)).max(index_subtree(right));
     gap.max_end
 }
 
@@ -127,6 +219,81 @@ fn visit_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_checks_completed_subtrees_not_nodes_or_empty_children() {
+        let mut gaps: Vec<_> = (0..8193).map(|i| Gap {
+            bounds: [i as f64, i as f64 + 2.0],
+            duration_sum: 2.0,
+            max_end: f64::NAN,
+        }).collect();
+        let checks = std::cell::Cell::new(0);
+        assert_eq!(index_max_end(&mut gaps, &|| {
+            checks.set(checks.get() + 1);
+            false
+        }).unwrap(), 8194.0);
+        assert_eq!(checks.get(), 8, "check once per bounded subtree, not per node");
+        fn verify(gaps: &[Gap]) -> f64 {
+            if gaps.is_empty() { return f64::NEG_INFINITY; }
+            let mid = gaps.len() / 2;
+            let expected = gaps[mid].bounds[1]
+                .max(verify(&gaps[..mid])).max(verify(&gaps[mid + 1..]));
+            assert_eq!(gaps[mid].max_end, expected);
+            expected
+        }
+        verify(&gaps);
+        for gap in &mut gaps { gap.max_end = f64::NAN; }
+        assert!(index_max_end(&mut gaps, &|| true).is_err());
+        assert_eq!(gaps.iter().filter(|gap| gap.max_end.is_finite()).count(), 1024);
+    }
+
+    #[test]
+    fn cancelled_index_build_releases_its_reservation() {
+        let budget = clicksync_core::SharedByteBudget::new(1024 * 1024);
+        let gaps = (0..8192).map(|i| MarkedGap {
+            bounds: [i as f64, i as f64 + 2.0], source_index: i,
+        }).collect();
+        let calls = std::cell::Cell::new(0);
+        let result = GapIndex::try_time(gaps, Some(budget.try_reserve(8192 * 64).unwrap()), &|| {
+            calls.set(calls.get() + 1);
+            calls.get() > 12
+        });
+        assert!(result.is_err());
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn sparse_gap_results_release_whole_history_scratch() {
+        let budget = clicksync_core::SharedByteBudget::new(1024 * 1024);
+        let index = GapIndex::new(vec![[1.0, 5.0]], Some(budget.try_reserve(640_000).unwrap()));
+        assert_eq!(budget.reserved_bytes(), std::mem::size_of::<Gap>() + 16);
+        assert_eq!(index.query(2.0, 3.0).count, 1);
+        drop(index);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn cropped_trajectory_gap_charges_only_the_retained_report_indices() {
+        use clicksync_core::{RawMouseMovementMode, RawMouseRecord, Session, SharedByteBudget};
+        let mut session = Session::default_with_metadata(Default::default()).unwrap();
+        session.begin_collecting(0, true, false).unwrap();
+        for i in 0..16 {
+            let dx = if i == 8 { 24 } else { 4 };
+            session.append(RawMouseRecord::new(dx, 0, 1000 * i, i + 1, i + 1,
+                RawMouseMovementMode::Relative)).unwrap();
+        }
+        let snapshot = session.snapshot().unwrap();
+        let budget = SharedByteBudget::new(64 * snapshot.event_count());
+        let lease = budget.try_reserve(64 * snapshot.event_count()).unwrap();
+        let gaps = GapIndex::try_trajectory(&snapshot, clicksync_chart::TimeBasis::RawCapture,
+            Some((0.0, 0.0)), Some(lease), &|| false).unwrap();
+        assert_eq!(gaps.trajectory_all_source_indices(), [8]);
+        assert!(gaps.trajectory_source_indices().is_empty());
+        let indices = gaps.all_trajectory_when_filtered.as_ref().unwrap();
+        assert_eq!(budget.reserved_bytes(), indices.capacity() * size_of::<usize>());
+        drop(gaps);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
 
     #[test]
     fn visible_gaps_include_crossings_but_not_zero_width_boundary_contacts() {

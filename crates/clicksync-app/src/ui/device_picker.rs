@@ -11,18 +11,33 @@ pub(super) fn text_trigger(
     palette: design::Palette,
     english: bool,
     enabled: bool,
+    open: bool,
     anchor: &Anchor,
 ) -> gpui::Stateful<gpui::Div> {
-    trigger_content(id, label, english, anchor)
-        .h(px(45.0))
-        .border_b_1()
+    trigger_content(id, label, english, open, palette, anchor)
+        .h(px(42.0))
+        .rounded(design::radius(design::RADIUS_CONTROL))
+        .border_1()
         .border_color(rgb(palette.hairline))
-        .text_size(px(22.0))
-        .font_weight(gpui::FontWeight::BOLD)
+        .bg(rgb(if open {
+            palette.control_selected
+        } else {
+            palette.panel
+        }))
+        .text_size(px(design::Typography::for_language(english).combo))
+        .font_weight(gpui::FontWeight::MEDIUM)
         .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(move |style| style.text_color(rgb(palette.accent)))
-                .active(|style| style.opacity(0.7))
+            row.focusable()
+                .cursor_pointer()
+                .hover(move |style| {
+                    style.bg(rgb(if open {
+                        palette.control_selected
+                    } else {
+                        palette.hover
+                    }))
+                })
+                .active(move |style| style.bg(rgb(palette.control_selected)))
+                .focus_visible(move |style| style.border_color(rgb(palette.accent)))
         })
         .when(!enabled, |row| row.opacity(0.4))
 }
@@ -31,6 +46,8 @@ fn trigger_content(
     id: impl Into<gpui::SharedString>,
     label: Option<&str>,
     english: bool,
+    open: bool,
+    palette: design::Palette,
     anchor: &Anchor,
 ) -> gpui::Stateful<gpui::Div> {
     let anchor = anchor.clone();
@@ -48,11 +65,12 @@ fn trigger_content(
         .id(id.into())
         .relative()
         .w_full()
+        .px(px(12.0))
         .flex()
         .items_center()
         .gap(px(12.0))
         .child(div().min_w_0().flex_1().truncate().child(label))
-        .child(div().flex_shrink_0().text_size(px(11.0)).child("▾"))
+        .child(design::chevron(open, palette))
         .child(
             canvas(move |bounds, _, _| anchor.0.set(bounds), |_, _, _, _| {})
                 .absolute()
@@ -76,18 +94,23 @@ pub(super) fn option(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .p(px(12.0))
+        .gap(px(6.0))
+        .p(px(10.0))
+        .rounded(design::radius(design::RADIUS_CONTROL))
         .border_1()
-        .border_color(rgb(palette.hairline))
-        .bg(rgb(if selected {
-            palette.selected
-        } else {
-            palette.background
-        }))
+        .border_color(gpui::transparent_black())
+        .when(selected, |row| row.bg(rgb(palette.control_selected)))
+        .focusable()
         .cursor_pointer()
-        .hover(move |style| style.bg(rgb(palette.hover)))
-        .active(|style| style.opacity(0.8))
+        .hover(move |style| {
+            style.bg(rgb(if selected {
+                palette.control_selected
+            } else {
+                palette.hover
+            }))
+        })
+        .active(move |style| style.bg(rgb(palette.control_selected)))
+        .focus_visible(move |style| style.border_color(rgb(palette.accent)))
         .child(
             div()
                 .w_full()
@@ -131,11 +154,13 @@ pub(super) fn popup(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .p(px(8.0))
+        .gap(px(6.0))
+        .p(px(6.0))
+        .rounded(design::radius(design::RADIUS_SURFACE))
         .bg(rgb(palette.panel))
         .border_1()
         .border_color(rgb(palette.hairline))
+        .shadow_md()
         .occlude()
         .on_mouse_down_out(move |event, window, cx| {
             // The trigger and popup form one interaction; only clicks outside both dismiss.

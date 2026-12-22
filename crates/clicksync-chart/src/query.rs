@@ -1,11 +1,45 @@
 use crate::{
     analysis::{ChartEngine, Work, histogram::Histogram},
     geometry::{Coordinate, Point, Sample},
-    input::{ChartError, ChartParameters, DataVersion, FixedPrefix, Metric},
+    input::{ChartError, ChartParameters, DataVersion, FixedPrefix, Metric, TimeBasis},
 };
 use clicksync_core::SessionEvent;
 use std::ops::Range;
 pub mod hit;
+pub mod summary;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrajectoryReport {
+    pub event: SessionEvent,
+    pub previous_position: Option<Point>,
+    pub capture_ms: f64,
+    pub interval_ms: Option<f64>,
+}
+
+/// Read the hit and its immediate predecessor from one device's presented prefix.
+/// Both times use the raw capture clock even when the linked charts use logical time.
+/// A pause breaks the step; a nonpositive interval leaves the spatial step intact.
+pub fn trajectory_report(prefix: FixedPrefix<'_>, index: usize) -> Option<TrajectoryReport> {
+    let event = prefix.event_at(index)?;
+    let previous = index
+        .checked_sub(1)
+        .and_then(|i| prefix.event_at(i))
+        .filter(|p| p.session_segment_id == event.session_segment_id);
+    let frequency = prefix.version().timestamp_frequency;
+    Some(TrajectoryReport {
+        event,
+        previous_position: previous.map(|p| Point {
+            x: Coordinate::Integer(p.session_cumulative_x),
+            y: Coordinate::Integer(p.session_cumulative_y),
+        }),
+        capture_ms: Coordinate::Time {
+            ticks: event.raw_relative_ticks,
+            frequency,
+        }
+        .value(),
+        interval_ms: previous.and_then(|p| TimeBasis::RawCapture.interval(p, event, frequency)),
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExactQueryResult {
@@ -24,6 +58,17 @@ pub fn query(
     prefix: FixedPrefix<'_>,
     range: Range<usize>,
     parameters: &ChartParameters,
+) -> Result<ExactQueryResult, ChartError> {
+    query_with_samples(prefix, range, parameters, None)
+}
+
+/// Reuses exact analytical samples, never simplified render geometry. The caller
+/// must supply this entire fixed prefix with matching parameters and source order.
+pub fn query_with_samples(
+    prefix: FixedPrefix<'_>,
+    range: Range<usize>,
+    parameters: &ChartParameters,
+    cached: Option<&[std::sync::Arc<crate::GeometryBlock>]>,
 ) -> Result<ExactQueryResult, ChartError> {
     parameters.validate()?;
     if range.start > range.end || range.end > prefix.len() {
@@ -50,6 +95,11 @@ pub fn query(
     };
     let mut samples = if independent {
         independent_samples(prefix, range.clone(), parameters)
+    } else if let Some(blocks) = cached {
+        let first = blocks.partition_point(|block| block.source_range.end <= range.start);
+        blocks[first..].iter().take_while(|block| block.source_range.start < range.end)
+            .flat_map(|block| block.samples.iter().copied())
+            .filter(|sample| range.contains(&sample.source_index)).collect()
     } else {
         let mut engine = ChartEngine::new(parameters.clone(), 4096)?;
         engine.finish(prefix)?;

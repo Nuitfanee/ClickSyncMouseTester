@@ -7,11 +7,82 @@ use clicksync_chart::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
     Count,
+    FractionalCount,
     Milliseconds,
     Hertz,
     MetersPerSecond,
     Millimeters,
     Percent,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HistogramTails {
+    pub lower: bool,
+    pub upper: bool,
+}
+
+impl HistogramTails {
+    pub fn at(self, bins: &[HistogramBin], bin: HistogramBin) -> Self {
+        Self {
+            lower: self.lower
+                && bins
+                    .first()
+                    .is_some_and(|first| first.minimum == bin.minimum),
+            upper: self.upper && bins.last().is_some_and(|last| last.maximum == bin.maximum),
+        }
+    }
+}
+
+impl super::ChartResult {
+    /// Comparison layers use identical classes, including an open end observed by either device.
+    pub(crate) fn histogram_axis(&self) -> (&[HistogramBin], HistogramTails) {
+        let Some(bins) = self
+            .datasets
+            .iter()
+            .map(|d| d.histogram.as_slice())
+            .find(|b| !b.is_empty())
+        else {
+            return (&[], HistogramTails::default());
+        };
+        let mut tails = HistogramTails::default();
+        for [minimum, maximum] in self.datasets.iter().filter_map(|d| d.histogram_extent) {
+            tails.lower |= minimum < bins[0].minimum;
+            tails.upper |= maximum > bins[bins.len() - 1].maximum;
+        }
+        (bins, tails)
+    }
+}
+
+/// Compact unscaled measurements; preserve significant digits for very small values.
+pub fn compact_number(value: f64, significant: usize) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    if !value.is_finite() {
+        return "—".into();
+    }
+    let significant = significant.clamp(1, 15);
+    let exponent = value.abs().log10().floor() as i32;
+    if !(-6..12).contains(&exponent) {
+        let text = format!("{:.*e}", significant - 1, value);
+        let (number, exponent) = text.split_once('e').unwrap();
+        return format!("{}e{exponent}", trim_decimal(number));
+    }
+    let precision = significant as i32 - 1 - exponent;
+    if precision <= 0 {
+        let step = 10.0_f64.powi(-precision);
+        format!("{:.0}", (value / step).round() * step)
+    } else {
+        trim_decimal(&format!("{:.*}", precision as usize, value)).to_owned()
+    }
+}
+
+fn trim_decimal(number: &str) -> &str {
+    if number.contains('.') {
+        number.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        number
+    }
 }
 
 impl Unit {
@@ -36,7 +107,7 @@ impl Unit {
         match kind {
             PlotKind::Trajectory => [Self::Count; 2],
             PlotKind::Histogram => [
-                value,
+                Self::histogram_metric(parameters.metric),
                 match parameters.histogram.map(|spec| spec.scale) {
                     Some(HistogramScale::Percent) => Self::Percent,
                     _ => Self::Count,
@@ -46,9 +117,18 @@ impl Unit {
         }
     }
 
+    fn histogram_metric(metric: Metric) -> Self {
+        match metric {
+            Metric::CountTrend(_) | Metric::DeltaMagnitude | Metric::PathLength => {
+                Self::FractionalCount
+            }
+            _ => Self::metric(metric),
+        }
+    }
+
     pub fn symbol(self) -> &'static str {
         match self {
-            Self::Count => "count",
+            Self::Count | Self::FractionalCount => "count",
             Self::Milliseconds => "ms",
             Self::Hertz => "Hz",
             Self::MetersPerSecond => "m/s",
@@ -100,15 +180,35 @@ impl Unit {
     }
 
     pub fn histogram_range(self, metric: Metric, bin: HistogramBin, last: bool) -> String {
-        if matches!(metric, Metric::Count(_) | Metric::Cumulative(_)) {
-            // Integer-centred bins may have half-count edges; show the included counts.
+        self.histogram_range_with_tails(metric, bin, last, HistogramTails::default())
+    }
+
+    pub fn histogram_range_with_tails(
+        self,
+        metric: Metric,
+        bin: HistogramBin,
+        last: bool,
+        tails: HistogramTails,
+    ) -> String {
+        Self::histogram_metric(metric).bin_label(bin, last, tails)
+    }
+
+    pub(crate) fn bin_label(self, bin: HistogramBin, last: bool, tails: HistogramTails) -> String {
+        if tails.lower && tails.upper {
+            return "(−∞, +∞)".into();
+        }
+        if self == Self::Count {
             let first = bin.minimum.ceil();
             let end = if last {
                 bin.maximum.floor()
             } else {
                 bin.maximum.ceil() - 1.0
             };
-            return if first == end {
+            return if tails.lower {
+                format!("≤ {}", self.value(Coordinate::Scalar(end)))
+            } else if tails.upper {
+                format!("≥ {}", self.value(Coordinate::Scalar(first)))
+            } else if first == end {
                 self.value(Coordinate::Scalar(first))
             } else {
                 format!(
@@ -118,12 +218,24 @@ impl Unit {
                 )
             };
         }
-        format!(
-            "[{}, {}{}",
-            self.value(Coordinate::Scalar(bin.minimum)),
-            self.value(Coordinate::Scalar(bin.maximum)),
-            if last { "]" } else { ")" },
-        )
+        let width = bin.maximum - bin.minimum;
+        let edge = |v: f64| {
+            let significant =
+                (3.0 + v.abs().log10().floor() - width.log10().floor()).clamp(3.0, 15.0);
+            compact_number(v, significant as usize)
+        };
+        if tails.lower {
+            format!("{} {}", if last { "≤" } else { "<" }, edge(bin.maximum))
+        } else if tails.upper {
+            format!("≥ {}", edge(bin.minimum))
+        } else {
+            format!(
+                "[{}, {}{}",
+                edge(bin.minimum),
+                edge(bin.maximum),
+                if last { "]" } else { ")" }
+            )
+        }
     }
 
     pub fn ticks(self, origin: Coordinate, span: f64, pixels: f32) -> Vec<Tick> {
@@ -298,5 +410,50 @@ mod tests {
             [Unit::Count, Unit::Percent]
         );
         assert_eq!(Unit::Percent.value(Coordinate::Scalar(12.5)), "12.500000");
+    }
+
+    #[test]
+    fn histogram_labels_distinguish_open_tails_and_fractional_counts() {
+        let lower = HistogramTails {
+            lower: true,
+            upper: false,
+        };
+        let upper = HistogramTails {
+            lower: false,
+            upper: true,
+        };
+        let both = HistogramTails {
+            lower: true,
+            upper: true,
+        };
+        let bin = HistogramBin {
+            minimum: 0.2475,
+            maximum: 0.25,
+            count: 1,
+            value: 1.0,
+        };
+        let axis = clicksync_chart::Axis::X;
+        assert_eq!(Unit::Milliseconds.bin_label(bin, false, lower), "< 0.25");
+        assert_eq!(Unit::Milliseconds.bin_label(bin, true, lower), "≤ 0.25");
+        assert_eq!(Unit::Milliseconds.bin_label(bin, true, upper), "≥ 0.2475");
+        assert_eq!(Unit::Milliseconds.bin_label(bin, true, both), "(−∞, +∞)");
+        let fractional = Unit::histogram_metric(Metric::CountTrend(axis));
+        assert_eq!(
+            fractional.bin_label(bin, false, HistogramTails::default()),
+            "[0.2475, 0.25)"
+        );
+        assert!(fractional.ticks(Coordinate::Scalar(0.2), 0.1, 480.0).len() > 1);
+        let discrete = HistogramBin {
+            minimum: -1.5,
+            maximum: -0.5,
+            ..bin
+        };
+        assert_eq!(Unit::Count.bin_label(discrete, false, lower), "≤ -1");
+        assert_eq!(Unit::Count.bin_label(discrete, true, upper), "≥ -1");
+        assert_eq!(both.at(&[discrete, bin], discrete), lower);
+        assert_eq!(both.at(&[discrete, bin], bin), upper);
+        assert_eq!(compact_number(1e-8, 4), "1e-8");
+        assert_eq!(compact_number(0.025123, 4), "0.02512");
+        assert_eq!(compact_number(-0.0, 4), "0");
     }
 }

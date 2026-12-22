@@ -3,6 +3,7 @@ pub mod detail;
 pub mod histogram;
 pub mod keys;
 pub mod polling;
+pub mod polling_counts;
 pub mod sensitivity;
 pub mod statistics;
 mod velocity;
@@ -80,9 +81,111 @@ pub struct ChartEngine {
     velocity_cache: Option<velocity::VelocityCache>,
     revisable_sample: usize,
     non_monotonic: bool,
+    window_trimmed: bool,
+    working_budget: Option<std::sync::Arc<clicksync_core::SharedByteBudget>>,
+    working_leases: Vec<clicksync_core::BudgetReservation>,
+    working_reserved: usize,
+    needs_rebuild: bool,
 }
 
 impl ChartEngine {
+    pub fn with_budget(mut self, budget: std::sync::Arc<clicksync_core::SharedByteBudget>) -> Self {
+        self.set_budget(budget);
+        self
+    }
+    pub fn set_budget(&mut self, budget: std::sync::Arc<clicksync_core::SharedByteBudget>) {
+        // An engine's mutable allocations never migrate between budget owners.
+        if let Some(current) = &self.working_budget {
+            assert!(std::sync::Arc::ptr_eq(current, &budget));
+        }
+        self.geometry.set_budget(budget.clone());
+        self.working_budget = Some(budget);
+    }
+
+    pub fn reserved_working_bytes(&self) -> usize { self.working_reserved }
+
+    /// Frozen caches retain allocated values, not the worst-case transient
+    /// replacement/filter workspace. The next update readmits scratch normally.
+    pub fn release_working_scratch(&mut self) {
+        let retained = self.cached_value_bytes().saturating_add(4096);
+        while self.working_reserved > retained {
+            let Some(lease) = self.working_leases.last_mut() else { break };
+            let release = (self.working_reserved - retained).min(lease.bytes());
+            lease.shrink_to(lease.bytes() - release);
+            self.working_reserved -= release;
+            if lease.bytes() == 0 { self.working_leases.pop(); }
+        }
+    }
+
+    fn reserve_working(&mut self, end: usize) -> Result<(), ChartError> {
+        let Some(budget) = &self.working_budget else { return Ok(()) };
+        let required = self.working_capacity_bytes(end).ok_or(ChartError::AllocationFailed)?;
+        if required > self.working_reserved {
+            let lease = budget.try_reserve(required - self.working_reserved)
+                .map_err(|_| ChartError::BudgetExceeded)?;
+            self.working_leases.push(lease);
+            self.working_reserved = required;
+        }
+        Ok(())
+    }
+    pub fn set_geometry_budget(&mut self, budget: std::sync::Arc<clicksync_core::SharedByteBudget>) {
+        self.geometry.set_budget(budget);
+    }
+    /// Upper bound for mutable values plus revision scratch for this prefix.
+    /// Geometry and renderer/index payloads have separate lifetime owners.
+    pub fn working_capacity_bytes(&self, end: usize) -> Option<usize> {
+        let n = value_capacity(end, end)?;
+        let sample = std::mem::size_of::<Sample>();
+        let metric = self.parameters.metric;
+        let direct = !metric.window() && !metric.velocity() && self.histogram.is_none();
+        let target = if direct {
+            let additional = end.saturating_sub(self.state.processed_end);
+            let capacity = if additional > self.raw.capacity() {
+                value_capacity(self.raw.capacity(), additional)?
+            } else { self.raw.capacity() };
+            capacity.checked_mul(sample)?
+        } else if metric.velocity() {
+            // Output, estimates, replacement, filters, path and segment directory.
+            n.checked_mul(sample * 5 + 8 * 10 + std::mem::size_of::<Range<usize>>())?
+        } else {
+            let retained = if self.parameters.metric.window() && self.histogram.is_none() {
+                value_capacity(self.raw.capacity(), self.raw.len().checked_add(
+                    end.saturating_sub(self.state.processed_end))?)?
+            } else { n };
+            retained.checked_mul(sample * 3 + 8 * 5)?
+        };
+        target.max(self.cached_value_bytes()).checked_add(4096)
+    }
+
+    fn prepare_values(&mut self, end: usize) -> Result<(), ChartError> {
+        fn reserve<T>(values: &mut Vec<T>, count: usize) -> Result<(), ChartError> {
+            if count > values.capacity() {
+                let capacity = value_capacity(values.capacity(), count)
+                    .ok_or(ChartError::AllocationFailed)?;
+                values.try_reserve_exact(capacity - values.len())
+                    .map_err(|_| ChartError::AllocationFailed)?;
+            }
+            Ok(())
+        }
+        let metric = self.parameters.metric;
+        let direct = !metric.window() && !metric.velocity() && self.histogram.is_none();
+        let window_count = self.raw.len().checked_add(end.saturating_sub(self.state.processed_end))
+            .ok_or(ChartError::AllocationFailed)?;
+        if !metric.velocity() {
+            reserve(&mut self.raw, if direct { end - self.state.processed_end }
+                else if metric.window() && self.histogram.is_none() { window_count }
+                else { end })?;
+        }
+        let output_count = if metric.window() && self.histogram.is_none() {
+            window_count.checked_add(1).ok_or(ChartError::AllocationFailed)?
+        } else { end };
+        if !direct { reserve(&mut self.output, output_count)?; }
+        if metric.window() { reserve(&mut self.sums, if self.histogram.is_none() {
+            window_count + 1
+        } else { end + 1 })?; }
+        if metric == Metric::PathSpeed { reserve(&mut self.path_prefix, end + 1)?; }
+        Ok(())
+    }
     pub fn new(parameters: ChartParameters, block_capacity: usize) -> Result<Self, ChartError> {
         parameters.validate()?;
         if block_capacity == 0 {
@@ -111,6 +214,11 @@ impl ChartEngine {
             velocity_cache: None,
             revisable_sample: 0,
             non_monotonic: false,
+            window_trimmed: false,
+            working_budget: None,
+            working_leases: Vec::new(),
+            working_reserved: 0,
+            needs_rebuild: false,
         })
     }
 
@@ -124,6 +232,23 @@ impl ChartEngine {
 
     pub fn geometry(&self) -> &GeometryStore {
         &self.geometry
+    }
+
+    /// Fork an elementary, exact prefix by sharing its immutable geometry.
+    /// Window/filter state has revision dependencies and is deliberately not
+    /// cloned. The new owner readmits its own mutable append scratch on demand.
+    pub fn share_direct_prefix(&self) -> Option<Self> {
+        if self.parameters.metric.window() || self.parameters.metric.velocity()
+            || self.histogram.is_some() || self.needs_rebuild || self.state.processed_end == 0
+        { return None; }
+        let mut shared = Self::new(self.parameters.clone(), self.geometry.block_capacity()).ok()?;
+        shared.state = self.state.clone();
+        shared.geometry = self.geometry.clone();
+        shared.previous_event = self.previous_event;
+        shared.path_prefix[0] = self.path_prefix[0];
+        shared.non_monotonic = self.non_monotonic;
+        shared.working_budget = self.working_budget.clone();
+        Some(shared)
     }
 
     pub fn histogram(&self) -> Option<&Histogram> {
@@ -187,7 +312,34 @@ impl ChartEngine {
     }
 
     fn update(&mut self, prefix: FixedPrefix<'_>, finish: bool) -> Result<ChartDelta, ChartError> {
+        // Failure recovery does not permit dataset/generation regression.
         self.validate_prefix(prefix)?;
+        if self.state.finished {
+            return self.update_prepared(prefix, finish);
+        }
+        if self.needs_rebuild {
+            // Recover on the same API instance without cloning every working
+            // array on successful frames. Old immutable readers remain valid.
+            let mut replacement = Self::new(self.parameters.clone(), self.geometry.block_capacity())?;
+            if let Some(budget) = &self.working_budget { replacement.set_budget(budget.clone()); }
+            else if let Some(budget) = self.geometry.budget() { replacement.set_geometry_budget(budget.clone()); }
+            replacement.state.content_version = self.state.content_version;
+            *self = replacement;
+        }
+        self.reserve_working(prefix.len())?;
+        self.prepare_values(prefix.len())?;
+        let previous_event = self.previous_event;
+        let answer = self.update_prepared(prefix, finish);
+        if answer.is_err() {
+            // validate_prefix must still compare against the committed prefix,
+            // not the last record read by the failed, uncommitted attempt.
+            self.previous_event = previous_event;
+            self.needs_rebuild = true;
+        }
+        answer
+    }
+
+    fn update_prepared(&mut self, prefix: FixedPrefix<'_>, finish: bool) -> Result<ChartDelta, ChartError> {
         let old_end = self.state.processed_end;
         let mut work = Work {
             context_record_reads: usize::from(
@@ -209,9 +361,42 @@ impl ChartEngine {
             });
         }
         self.state.content_version += 1;
+        let direct = !self.parameters.metric.window()
+            && !self.parameters.metric.velocity()
+            && self.histogram.is_none();
+        // Elementary charts only need the previous event and immutable geometry.
+        // Do not retain two additional full-history Sample vectors per panel.
+        if direct {
+            self.raw.clear();
+        }
         self.read_new(prefix, &mut work);
-        if self.parameters.metric.velocity() && prefix.len() > old_end {
-            changed_blocks = self.update_velocity(prefix, &mut work, &mut changes);
+        if self.window_trimmed && self.non_monotonic {
+            // A later timestamp regression invalidates finite-window eviction.
+            // Rebuild from the fixed original input, preserving the old numerical
+            // path and its Rebuild semantics rather than using a truncated tail.
+            let mut replacement = Self::new(self.parameters.clone(), self.geometry.block_capacity())?;
+            if let Some(budget) = &self.working_budget { replacement.set_budget(budget.clone()); }
+            else if let Some(budget) = self.geometry.budget() { replacement.set_geometry_budget(budget.clone()); }
+            replacement.state.content_version = self.state.content_version;
+            let mut delta = replacement.update(prefix, finish)?;
+            delta.work.new_record_reads = prefix.len() - old_end;
+            delta.work.context_record_reads += old_end;
+            *self = replacement;
+            return Ok(delta);
+        }
+        if direct && prefix.len() > old_end {
+            work.derived_evaluations += self.raw.len();
+            changed_blocks = self.geometry.replace_from(
+                old_end,
+                self.raw.iter().copied(),
+                self.state.content_version,
+            )?;
+            work.geometry_samples_written += self.geometry.blocks()[changed_blocks.clone()]
+                .iter().map(|block| block.samples.len()).sum::<usize>();
+            changes.push(Change::Append(old_end..prefix.len()));
+            self.state.published_end = prefix.len();
+        } else if self.parameters.metric.velocity() && prefix.len() > old_end {
+            changed_blocks = self.update_velocity(prefix, &mut work, &mut changes)?;
         } else if prefix.len() > old_end {
             let start = if self.parameters.metric.window() {
                 if self.non_monotonic {
@@ -246,7 +431,7 @@ impl ChartEngine {
                 work.derived_evaluations += self.raw.len() - start;
                 self.raw[start..].to_vec()
             };
-            changed_blocks = self.replace_output(from, replacement, &mut work, &mut changes);
+            changed_blocks = self.replace_output(from, replacement, &mut work, &mut changes)?;
             changes.push(if self.non_monotonic && self.parameters.metric.window() {
                 Change::Rebuild {
                     source_range: from..prefix.len(),
@@ -279,12 +464,41 @@ impl ChartEngine {
         } else if !self.parameters.metric.velocity() {
             self.state.revisable_from = prefix.len();
         }
+        self.retain_window_tail();
         Ok(ChartDelta {
             changes,
             changed_blocks,
             state: self.state.clone(),
             work,
         })
+    }
+
+    fn retain_window_tail(&mut self) {
+        if !self.parameters.metric.window() || self.histogram.is_some() {
+            return;
+        }
+        if self.state.finished {
+            // Finished engines cannot accept an extension. Exact values live in
+            // immutable geometry, so none of the mutable window arrays is needed.
+            self.raw = Vec::new();
+            self.output = Vec::new();
+            self.sums = Vec::new();
+            self.release_working_scratch();
+            return;
+        }
+        if self.non_monotonic { return; }
+        let keep = window::retained_start(&self.raw, self.revisable_sample, &self.parameters);
+        if keep > 0 {
+            self.raw.drain(..keep);
+            // Do not rebase or resummate: retain the exact accumulated prefix
+            // values, including their original floating-point rounding.
+            self.sums.drain(..keep);
+            self.revisable_sample -= keep;
+            self.window_trimmed = true;
+        }
+        let stable = self.output.partition_point(|s| s.source_index < self.state.revisable_from);
+        // EMA needs the immediately preceding result; revised output remains.
+        self.output.drain(..stable.saturating_sub(1));
     }
 
     fn read_new(&mut self, prefix: FixedPrefix<'_>, work: &mut Work) {
@@ -298,14 +512,20 @@ impl ChartEngine {
             let dy = event.delta_y as f64;
             let distance = (dx * dx + dy * dy).sqrt();
             // Same left-to-right prefix addition as the legacy analysis index.
-            self.path_prefix
-                .push(self.path_prefix.last().unwrap() + distance);
-            if self
+            if matches!(metric, Metric::PathLength | Metric::PathSpeed) {
+                let next = self.path_prefix.last().unwrap() + distance;
+                if metric == Metric::PathLength {
+                    self.path_prefix[0] = next;
+                } else {
+                    self.path_prefix.push(next);
+                }
+            }
+            if metric.velocity() && self
                 .previous_event
                 .is_none_or(|previous| previous.session_segment_id != event.session_segment_id)
             {
                 self.spans.push(index..index + 1);
-            } else {
+            } else if metric.velocity() {
                 self.spans.last_mut().unwrap().end = index + 1;
             }
             if !metric.velocity() {
@@ -350,7 +570,9 @@ impl ChartEngine {
                     {
                         self.non_monotonic = true;
                     }
-                    self.sums.push(self.sums.last().unwrap() + y.value());
+                    if metric.window() {
+                        self.sums.push(self.sums.last().unwrap() + y.value());
+                    }
                     self.raw.push(sample);
                 }
             }
@@ -363,7 +585,7 @@ impl ChartEngine {
         prefix: FixedPrefix<'_>,
         work: &mut Work,
         changes: &mut Vec<Change>,
-    ) -> Range<usize> {
+    ) -> Result<Range<usize>, ChartError> {
         let ranges: Vec<_> = if self.parameters.time_basis == TimeBasis::Logical {
             std::iter::once(1.min(prefix.len())..prefix.len()).collect()
         } else {
@@ -383,7 +605,7 @@ impl ChartEngine {
                 &self.parameters,
                 work,
             ) {
-                let blocks = self.replace_output(from, replacement, work, changes);
+                let blocks = self.replace_output(from, replacement, work, changes)?;
                 first_block = first_block.min(blocks.start);
                 changes.push(if cache.non_monotonic {
                     Change::Rebuild {
@@ -414,7 +636,7 @@ impl ChartEngine {
         } else {
             self.spans.last().map_or(prefix.len(), |r| r.start.max(1))
         };
-        first_block..self.geometry.blocks().len()
+        Ok(first_block..self.geometry.blocks().len())
     }
 
     fn replace_output(
@@ -423,7 +645,7 @@ impl ChartEngine {
         replacement: Vec<Sample>,
         work: &mut Work,
         changes: &mut Vec<Change>,
-    ) -> Range<usize> {
+    ) -> Result<Range<usize>, ChartError> {
         let index = self.output.partition_point(|s| s.source_index < from);
         work.revisited_samples += self.output.len() - index;
         let metric = self.parameters.metric;
@@ -455,13 +677,21 @@ impl ChartEngine {
             from,
             self.output[index..].iter().copied(),
             self.state.content_version,
-        );
+        )?;
         work.geometry_samples_written += self.geometry.blocks()[blocks.clone()]
             .iter()
             .map(|b| b.samples.len())
             .sum::<usize>();
-        blocks
+        Ok(blocks)
     }
+}
+
+// Small inputs grow economically; long sessions add at most 64K elements of
+// headroom rather than reallocating the entire history every 1024 reports.
+// This is allocation headroom, not a new sample-count admission threshold.
+fn value_capacity(current: usize, required: usize) -> Option<usize> {
+    let grown = current.checked_add((current / 2).clamp(1024, 65_536))?;
+    required.max(grown).checked_add(1023).map(|n| n / 1024 * 1024)
 }
 
 pub(crate) fn delta(event: SessionEvent, axis: Axis) -> i32 {

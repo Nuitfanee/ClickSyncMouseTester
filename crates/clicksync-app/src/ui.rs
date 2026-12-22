@@ -1,4 +1,4 @@
-use crate::chart_view::{ChartView, ChartViewReport};
+use crate::chart_view::{ChartView, ChartViewReport, ViewPreset};
 use crate::gpui_bridge::{BridgeReport, GpuiBridge, SurfaceMetrics};
 use crate::product::{AnalysisRequest, DomainWorker, METRICS, Page, Settings};
 use crate::product_files::{FileRequest, FileResult, FileWorker, QuerySummary};
@@ -201,11 +201,9 @@ async fn activate_smoke_capture_window(
 struct GpuiHost {
     bridge: Option<GpuiBridge>,
     outcome: Arc<Mutex<WindowSmokeReport>>,
-    chart: Option<Rc<RefCell<ChartView>>>,
     runtime: Rc<RefCell<runtime::AppRuntime>>,
     receiver: runtime::ReceiverId,
     capture_diagnostics: Option<crate::backend::diagnostics::CaptureDiagnostics>,
-    target: Option<crate::chart::ChartRequest>,
     next_request: u64,
     control_error: Option<String>,
     backend_error: Option<String>,
@@ -235,12 +233,11 @@ struct GpuiHost {
     parameter_version: u64,
     view: crate::chart::ViewMode,
     file_busy: bool,
+    file_progress: (u64, u64),
     file_message: Option<String>,
     imported: Option<(Arc<clicksync_core::SessionSnapshot>, Option<f64>)>,
     comparison: Option<(Arc<clicksync_core::SessionSnapshot>, Option<f64>)>,
-    comparison_chart: Option<Rc<RefCell<ChartView>>>,
     import_identity: u64,
-    displayed: Option<Arc<crate::chart::ChartResult>>,
     query: Option<QuerySummary>,
     query_request: Option<u64>,
     focus: gpui::FocusHandle,
@@ -303,6 +300,7 @@ impl GpuiHost {
             backend.set_capture_permitted(window.is_window_active());
         }
         let settings = runtime.borrow().settings.clone();
+        let performance_logical = settings.performance_logical;
         let receiver = runtime.borrow_mut().attach();
         let mut keys = KeyEngine::default();
         keys.mouse_threshold_ms = settings.mouse_threshold_ms;
@@ -397,14 +395,24 @@ impl GpuiHost {
                 crate::capture_lock::CaptureLock::default()
             }
         };
+        let mut workspace = workspace::Workspace {
+            enabled: interactive,
+            dual: settings.performance_dual,
+            model: workspace::model::WorkspaceModel::new(
+                &settings.performance_layout,
+                &settings.monitor_metrics,
+            ),
+            ..Default::default()
+        };
+        if let Some(chart) = chart {
+            workspace.panes[0].views.push(chart);
+        }
         let mut host = Self {
             bridge,
             outcome,
-            chart,
             runtime,
             receiver,
             capture_diagnostics: None,
-            target: None,
             next_request: 1,
             control_error,
             backend_error: None,
@@ -430,16 +438,15 @@ impl GpuiHost {
             input_dropped: 0,
             lock,
             metric: 9,
-            logical: false,
+            logical: performance_logical,
             parameter_version: 0,
             view: crate::chart::ViewMode::FullSession,
             file_busy: false,
+            file_progress: (0, 0),
             file_message: None,
             imported: None,
             comparison: None,
-            comparison_chart: None,
             import_identity: 1 << 63,
-            displayed: None,
             query: None,
             query_request: None,
             focus: cx.focus_handle(),
@@ -451,10 +458,7 @@ impl GpuiHost {
             device_menu: false,
             custom_chrome: false,
             menu: navigation::Motion::new(false),
-            workspace: workspace::Workspace {
-                enabled: interactive,
-                ..Default::default()
-            },
+            workspace,
             owns_runtime: true,
         };
         if interactive
@@ -491,10 +495,19 @@ impl GpuiHost {
         }
     }
 
-    fn tick_chart(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn tick_chart(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use crate::{backend::CapturePhase, chart::*};
         let mut events = self.runtime.borrow_mut().poll(self.receiver);
         let mut changed = self.take_file_result(events.file.take());
+        let progress = if self.file_busy {
+            self.runtime.borrow().files.progress().bytes()
+        } else {
+            (0, 0)
+        };
+        if progress != self.file_progress {
+            self.file_progress = progress;
+            changed = true;
+        }
         changed |= self.business_events(&mut events);
         if let Some(error) = events.settings_error.take() {
             self.control_error = Some(error);
@@ -504,9 +517,32 @@ impl GpuiHost {
             self.activation_changed(window);
             changed = true;
         }
+        let setup_device_reply = self.page == Page::Performance
+            && !self.workspace.chart_window
+            && events
+                .control
+                .as_ref()
+                .is_some_and(|(action, _)| matches!(*action, "reset" | "discover"));
         if let Some((action, answer)) = events.control.take() {
+            if setup_device_reply {
+                if answer.is_err() {
+                    self.workspace.setup_requests = Default::default();
+                } else if action == "discover" {
+                    self.workspace.setup_requests.scan_requested_at = None;
+                }
+            }
             if let Ok(ack) = &answer {
-                acknowledge_capture_generation(&mut self.page_generation, action, ack);
+                match ack {
+                    crate::backend::polling::ControlAck::Record(ack) => {
+                        acknowledge_capture_generation(&mut self.page_generation, action, ack)
+                    }
+                    crate::backend::polling::ControlAck::Counts(_)
+                        if matches!(action, "start" | "resume" | "reset") =>
+                    {
+                        self.page_generation = self.page_generation.max(ack.generation())
+                    }
+                    _ => {}
+                }
             }
             if self.page == Page::Polling && action == "discover" && answer.is_ok() {
                 self.polling_discovered();
@@ -514,16 +550,10 @@ impl GpuiHost {
             if answer.is_ok() && matches!(action, "start" | "resume" | "reset") {
                 self.workspace.retire(&self.runtime.borrow());
                 self.workspace.resume();
-                for view in [&mut self.chart, &mut self.comparison_chart] {
-                    if let Some(view) = view.take() {
-                        view.borrow_mut().close();
-                    }
-                }
-                self.target = None;
-                self.displayed = None;
             }
             match answer {
                 Ok(_) if action == "start" => {
+                    self.workspace.clear_report_marks();
                     self.imported = None;
                     self.workspace.hidden_datasets.clear();
                     self.query = None;
@@ -534,6 +564,7 @@ impl GpuiHost {
                     self.changed_parameters();
                 }
                 Ok(_) if action == "reset" => {
+                    self.workspace.clear_report_marks();
                     self.workspace.groups.clear();
                     self.workspace.staged_group = None;
                     self.workspace.hidden_datasets.clear();
@@ -571,16 +602,28 @@ impl GpuiHost {
             }
         }
         let status = self.runtime.borrow().status();
+        let control = status.as_ref().and_then(|status| {
+            self.runtime
+                .borrow()
+                .backend
+                .as_ref()
+                .map(|b| b.control_view_from(status))
+        });
         if let Some(status) = status {
+            let control = control.as_ref().expect("backend control view");
             let current = status.generation >= self.page_generation;
-            changed |= update_backend_error(&mut self.backend_error, &status, self.page_generation);
+            changed |= if self.page == Page::Polling {
+                update_control_error(&mut self.backend_error, control, self.page_generation)
+            } else {
+                update_backend_error(&mut self.backend_error, &status, self.page_generation)
+            };
             let catalog_changed = self
                 .runtime
                 .borrow_mut()
                 .device_catalog
                 .update(&status.devices);
             changed |= catalog_changed;
-            if catalog_changed
+            if (catalog_changed || setup_device_reply)
                 && self.selection_initialized
                 && !self.lock.locked()
                 && self.runtime.borrow().pending_action().is_none()
@@ -600,8 +643,8 @@ impl GpuiHost {
                     .unwrap_or_default();
                 self.selection_initialized = !self.selected.is_empty();
             }
-            if current && self.page == Page::Polling {
-                changed |= self.update_polling_status(&status);
+            if control.generation >= self.page_generation && self.page == Page::Polling {
+                changed |= self.update_polling_status(control, &status.devices);
             }
             if current && self.page == Page::Sensitivity {
                 changed |= self.sensitivity_status(&status, cx);
@@ -609,11 +652,16 @@ impl GpuiHost {
             if current && self.page == Page::Calibration {
                 changed |= self.calibration_status(&status);
             }
-            if current && status.phase != self.last_phase {
-                self.last_phase = status.phase;
+            if accepts_control_phase(
+                control,
+                self.page_generation,
+                self.runtime.borrow().pending_action(),
+            ) && control.phase != self.last_phase
+            {
+                self.last_phase = control.phase;
                 changed = true;
                 if matches!(
-                    status.phase,
+                    control.phase,
                     CapturePhase::Stopped | CapturePhase::Paused | CapturePhase::Faulted
                 ) {
                     self.lock.release();
@@ -653,7 +701,9 @@ impl GpuiHost {
                 changed = true;
             }
         }
-        changed |= self.polling.finish_clear(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        changed |= self.polling.finish_clear(now);
+        changed |= self.polling.expire_scan_feedback(now);
         let domain_prefix = self
             .runtime
             .borrow()
@@ -663,11 +713,11 @@ impl GpuiHost {
         if self.page == Page::Polling
             && self.polling.has_session()
             && !self.polling.is_clearing()
-            && let Some(prefix) = &domain_prefix
-            && prefix.generation >= self.page_generation
+            && let Some(control) = &control
+            && control.generation >= self.page_generation
         {
-            self.configure_polling_sampling(prefix.clone());
-            changed |= self.accept_polling_sample();
+            self.configure_polling_sampling(control);
+            changed |= self.accept_polling_sample(control.generation);
         } else {
             self.runtime.borrow().polling_stream.clear(self.receiver.0);
         }
@@ -758,16 +808,18 @@ impl GpuiHost {
             }
             if !self.workspace.chart_window {
                 self.workspace.latest = Some(prefix);
-                self.observe_capture();
-                return changed;
+            } else {
+                let mut answers = std::mem::take(&mut events.monitors);
+                if let Some(answer) = events.chart.take() {
+                    answers.push((0, answer));
+                }
+                changed |= self.tick_workspace(prefix, answers, events.summary.take(), window, cx);
             }
-            let mut answers = std::mem::take(&mut events.monitors);
-            if let Some(answer) = events.chart.take() {
-                answers.push((0, answer));
-            }
-            changed |= self.tick_workspace(prefix, answers, events.summary.take(), window, cx);
         }
         self.observe_capture();
+        if self.page == Page::Performance && !self.workspace.chart_window {
+            self.finish_setup_requests(window, cx);
+        }
         changed
     }
 
@@ -803,6 +855,7 @@ impl GpuiHost {
     }
 
     fn capture_command(&mut self, action: &'static str) {
+        self.cancel_split_preview();
         if self.page == Page::Calibration && matches!(action, "start" | "resume") {
             self.begin_calibration_motion();
             return;
@@ -841,14 +894,26 @@ impl GpuiHost {
         use clicksync_core::protocol::{CaptureSource, ControlCommand};
         let runtime = self.runtime.clone();
         let services = runtime.borrow();
-        let Some(backend) = &services.backend else {
-            return;
-        };
         let pending = services.pending_action().is_some();
         // Admit the action before changing permission or cursor ownership.
         if pending && !matches!(action, "pause" | "stop") {
             return;
         }
+        if self.page == Page::Performance
+            && matches!(action, "start" | "resume")
+            && !self.performance_devices_available()
+        {
+            if !self.performance_capture_status().is_some_and(|status| {
+                status.capture_fault == Some(crate::backend::CaptureFault::DeviceDisconnected)
+                    && capture_status_error(&status).is_some()
+            }) {
+                self.control_error = Some(CAPTURE_SELECTION_UNAVAILABLE.into());
+            }
+            return;
+        }
+        let Some(backend) = &services.backend else {
+            return;
+        };
         if matches!(action, "pause" | "stop" | "reset") {
             backend.set_capture_permitted(false);
         }
@@ -856,7 +921,7 @@ impl GpuiHost {
             self.control_error = Some("请先激活 ClickSync 窗口".into());
             return;
         }
-        let status = backend.state();
+        let status = backend.control_view();
         if pending {
             self.lock.release();
             let command = if action == "pause" {
@@ -909,7 +974,8 @@ impl GpuiHost {
             }
             "stop" => ControlCommand::Stop,
             "reset" => ControlCommand::Reset {
-                generation: status.generation + 1,
+                // A previous reset reply may already have advanced the source ahead of its snapshot.
+                generation: status.generation.max(self.page_generation) + 1,
             },
             _ => return,
         };
@@ -926,10 +992,23 @@ impl GpuiHost {
         if action == "start" || action == "resume" {
             backend.set_capture_permitted(true);
         }
+        let command = match command {
+            ControlCommand::Start {
+                generation,
+                device_keys,
+                source,
+                ..
+            } if self.page == Page::Polling => crate::backend::polling::UiCommand::StartPolling {
+                generation,
+                device: device_keys[0],
+                source,
+            },
+            command => crate::backend::polling::UiCommand::Capture(command),
+        };
         drop(services);
         let enqueued = runtime
             .borrow_mut()
-            .enqueue_control(self.receiver, action, command);
+            .enqueue_ui(self.receiver, action, command);
         match enqueued {
             Ok(()) => {
                 if self.page == Page::Polling {
@@ -982,6 +1061,9 @@ impl GpuiHost {
         if self.was_active {
             return;
         }
+        self.workspace.setup_requests.open_after_devices = false;
+        self.cancel_split_preview();
+        self.cancel_analysis_pointer();
         if let Some(backend) = &self.runtime.borrow().backend {
             backend.set_capture_permitted(false);
         }
@@ -1018,11 +1100,10 @@ impl GpuiHost {
     }
     fn changed_parameters(&mut self) {
         self.parameter_version += 1;
-        self.workspace.targets = Default::default();
-        self.target = None;
+        self.invalidate_analysis();
         self.query = None;
         self.query_request = None;
-        if let Some(chart) = &self.chart {
+        for chart in self.all_plot_views() {
             let viewport = chart.borrow().viewport();
             chart.borrow_mut().set_viewport(viewport, false);
         }
@@ -1040,19 +1121,15 @@ impl GpuiHost {
                     self.domain_frame = None;
                 }
                 Page::Performance => {
+                    self.workspace.setup_requests = Default::default();
+                    self.workspace.clear_report_marks();
                     self.workspace.retire(&self.runtime.borrow());
                     self.reset_for_navigation();
                     self.imported = None;
                     self.comparison = None;
-                    self.displayed = None;
-                    for chart in [&self.chart, &self.comparison_chart].into_iter().flatten() {
-                        chart.borrow_mut().close();
-                    }
-                    self.chart = None;
-                    self.comparison_chart = None;
                     self.view = crate::chart::ViewMode::FullSession;
                     self.metric = 11;
-                    self.logical = false;
+                    self.logical = self.settings.performance_logical;
                     self.parameter_version += 1;
                 }
                 Page::Sensitivity => {
@@ -1084,7 +1161,6 @@ impl GpuiHost {
             self.query_request = None;
             self.import_identity += 1;
             self.domain_reset += 1;
-            self.target = None;
             self.page = page;
             self.edit = None;
             self.device_menu = false;
@@ -1105,6 +1181,7 @@ impl GpuiHost {
         !self.workspace.chart_window
             && !self.workspace.opening
             && self.workspace.child.is_none()
+            && !(self.page == Page::Performance && self.file_busy)
             && !self.lock.locked()
             && !self
                 .runtime
@@ -1117,6 +1194,7 @@ impl GpuiHost {
             return;
         }
         let brand = navigation::preferred_brand(&self.runtime.borrow(), &self.selected);
+        self.workspace.setup_requests.open_after_devices = false;
         self.keys.picking = false;
         self.device_menu = false;
         self.menu.show(brand);
@@ -1172,8 +1250,8 @@ impl GpuiHost {
             return false;
         };
         self.file_busy = false;
-        if self.workspace.enabled
-            && self.workspace.chart_window
+        if self.page == Page::Performance
+            && self.workspace.enabled
             && self.take_analysis_file_result(&result)
         {
             return true;
@@ -1341,6 +1419,13 @@ impl GpuiHost {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if self.workspace.split.dragging() {
+            if key == "escape" {
+                self.cancel_split(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.menu.visible() {
             if key == "enter" && !event.is_held && self.menu.interactive() {
                 self.menu.close(None);
@@ -1368,12 +1453,20 @@ impl GpuiHost {
             || self.workspace.monitor_menu
             || self.workspace.detail_menu
             || self.workspace.data_menu
+            || self.workspace.plot_menu.is_some()
+            || self.workspace.mode_menu
+            || self.workspace.marks_menu
+            || self.workspace.gap_help.is_some()
         {
             if key == "escape" && !event.is_held {
                 self.device_menu = false;
                 self.workspace.monitor_menu = false;
                 self.workspace.detail_menu = false;
                 self.workspace.data_menu = false;
+                self.workspace.plot_menu = None;
+                self.workspace.mode_menu = false;
+                self.workspace.marks_menu = false;
+                self.workspace.gap_help = None;
                 cx.notify();
             }
             cx.stop_propagation();
@@ -1387,6 +1480,8 @@ impl GpuiHost {
             if self.page == Page::Performance
                 && self.workspace.enabled
                 && self.lock.locked()
+                && self.workspace.model.mode
+                    == crate::product::performance_layout::ChartLayoutMode::Trajectory
                 && !event.keystroke.modifiers.control
                 && !event.keystroke.modifiers.alt
                 && !event.keystroke.modifiers.platform
@@ -1403,8 +1498,10 @@ impl GpuiHost {
                 "escape" => {
                     if self.keys.picking {
                         self.keys.picking = false;
+                    } else if self.workspace.inspection.is_locked() {
+                        self.dismiss_inspection_at(window.mouse_position(), cx);
                     } else if self.workspace.chart_window
-                        && self.workspace.detail.is_some()
+                        && self.workspace.model.is_detail()
                         && !self.lock.locked()
                     {
                         self.show_plot_overview();
@@ -1467,13 +1564,16 @@ impl GpuiHost {
     }
 
     fn release_surface(&mut self) {
+        self.cancel_split_preview();
         if let Some(backend) = &self.runtime.borrow().backend {
             backend.set_capture_permitted(false);
         }
         self.lock.release();
         self.observe_capture();
-        if let Some(chart) = &self.chart {
+        if let Some(chart) = self.analysis_chart() {
             self.outcome.lock().expect("window outcome").chart = Some(chart.borrow().report());
+        }
+        for chart in self.all_plot_views() {
             chart.borrow_mut().close();
         }
         if let Some(bridge) = &mut self.bridge {
@@ -1487,8 +1587,8 @@ impl GpuiHost {
             drop(self.capture_diagnostics.take());
             return;
         }
-        self.workspace.retire(&self.runtime.borrow());
         self.release_surface();
+        self.workspace.retire(&self.runtime.borrow());
         self.runtime.borrow_mut().invalidate(self.receiver);
         if self.owns_runtime
             && let Err(error) = self.runtime.borrow_mut().shutdown()
@@ -1521,7 +1621,13 @@ impl Render for GpuiHost {
             }
         }
         self.outcome.lock().expect("window outcome").frame_count += 1;
-        if self.custom_chrome && self.menu.visible() && self.menu.coverage >= 1.0 {
+        // Closing must prepare the revealed page even while the curtain is
+        // held at full coverage for the startup window's first presentation.
+        if self.custom_chrome
+            && self.menu.visible()
+            && self.menu.coverage >= 1.0
+            && self.menu.phase != navigation::Phase::Closing
+        {
             return shell::frame(div().id("covered-product").size_full(), self, window, cx);
         }
         if self.page == Page::Keys {
@@ -1594,6 +1700,16 @@ fn reconcile_setup_selection(
     }
 }
 
+fn accepts_control_phase(
+    status: &crate::backend::polling::ControlView,
+    minimum: u64,
+    pending: Option<&str>,
+) -> bool {
+    // Activation may first stop the previous mode. Its interim stopped/paused
+    // publication must not revoke the permission belonging to the pending start.
+    status.generation >= minimum && !matches!(pending, Some("start" | "resume"))
+}
+
 fn acknowledge_capture_generation(
     minimum: &mut u64,
     action: &str,
@@ -1644,8 +1760,49 @@ fn update_backend_error(
     true
 }
 
+fn update_control_error(
+    error: &mut Option<String>,
+    status: &crate::backend::polling::ControlView,
+    minimum: u64,
+) -> bool {
+    let next = if status.generation < minimum
+        || status.capture_fault == Some(crate::backend::CaptureFault::DeviceDisconnected)
+    {
+        None
+    } else {
+        status
+            .error
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                status
+                    .incomplete()
+                    .then_some("Capture data is incomplete; reset and measure again.")
+            })
+    };
+    if error.as_deref() == next {
+        return false;
+    }
+    *error = next.map(str::to_owned);
+    true
+}
+
+const CAPTURE_SELECTION_UNAVAILABLE: &str =
+    "Start requires available, distinct physical mouse devices";
+const CAPTURE_RESUME_UNAVAILABLE: &str = "there is no complete, connected capture to resume";
+
 fn localized_capture_error(error: &str, english: bool) -> &str {
     match (error, english) {
+        (CAPTURE_SELECTION_UNAVAILABLE, false) => {
+            "请连接并选择可用的鼠标，多设备模式下请选择不同的鼠标。"
+        }
+        (CAPTURE_SELECTION_UNAVAILABLE, true) => {
+            "Select connected mouse devices. For multiple devices, select different physical mice."
+        }
+        (CAPTURE_RESUME_UNAVAILABLE, false) => "本次记录无法继续，请确认鼠标已连接并开始新记录。",
+        (CAPTURE_RESUME_UNAVAILABLE, true) => {
+            "This recording cannot be resumed. Check the mouse connection and start a new recording."
+        }
         ("selected input device disconnected", false) => "鼠标连接已中断，请重新连接后开始新测量。",
         ("selected input device disconnected", true) => {
             "Mouse connection interrupted. Reconnect it and start a new measurement."
@@ -1786,6 +1943,33 @@ mod capture_error_tests {
     use crate::backend::{AppStatus, CapturePhase};
 
     #[test]
+    fn disconnected_start_and_resume_rejections_follow_the_interface_language() {
+        for (error, chinese) in [
+            (
+                CAPTURE_SELECTION_UNAVAILABLE,
+                "请连接并选择可用的鼠标，多设备模式下请选择不同的鼠标。",
+            ),
+            (
+                CAPTURE_RESUME_UNAVAILABLE,
+                "本次记录无法继续，请确认鼠标已连接并开始新记录。",
+            ),
+        ] {
+            let control = Some(error.to_owned());
+            assert_eq!(
+                localized_ui_error(&control, &None, false).as_deref(),
+                Some(chinese)
+            );
+            let english = localized_ui_error(&control, &None, true).unwrap();
+            assert!(english.is_ascii() && !english.is_empty());
+            assert_eq!(control.as_deref(), Some(error));
+        }
+        let unknown = Some("unknown capture diagnostic".into());
+        for english in [false, true] {
+            assert_eq!(localized_ui_error(&unknown, &None, english), unknown);
+        }
+    }
+
+    #[test]
     fn setup_reclassification_replaces_siblings_and_clears_invalid_slots_without_shifting_b() {
         use clicksync_core::devices::{DeviceCatalog, DeviceDescriptor, EndpointRole};
         let descriptor = |key, group: &str| {
@@ -1829,6 +2013,26 @@ mod capture_error_tests {
         assert_eq!(disconnected, [2]);
     }
 
+    #[test]
+    fn pending_activation_cannot_release_the_lock_from_an_interim_old_phase() {
+        use crate::backend::{AppStatus, CapturePhase, polling::ControlView};
+        for phase in [
+            CapturePhase::Stopped,
+            CapturePhase::Paused,
+            CapturePhase::Faulted,
+            CapturePhase::Collecting,
+        ] {
+            let status = ControlView::from(&AppStatus {
+                generation: 7,
+                phase,
+                ..Default::default()
+            });
+            assert!(!accepts_control_phase(&status, 7, Some("start")));
+            assert!(!accepts_control_phase(&status, 7, Some("resume")));
+            assert!(accepts_control_phase(&status, 7, None));
+            assert!(!accepts_control_phase(&status, 8, None));
+        }
+    }
     #[test]
     fn capture_ack_floor_never_regresses_or_advances_for_a_rejection() {
         use clicksync_core::protocol::{CaptureAck, CommandTag};

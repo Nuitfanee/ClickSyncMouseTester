@@ -1,15 +1,10 @@
 //! One report-rate owner publishes metrics and history from certified source observations.
-use crate::backend::{CapturePhase, PrefixReader, SessionPrefix};
-use clicksync_capture::watermark::Checkpoint;
-use clicksync_chart::analysis::polling::{
-    HistoryPoint, PollingEngine, PollingMetrics, PollingMode, RateStatus,
-};
+use clicksync_capture::polling::{Observation, Phase, Reader as CountReader};
+use clicksync_chart::analysis::polling::{HistoryPoint, PollingMetrics, PollingMode, RateStatus};
+use clicksync_chart::analysis::polling_counts::CountEngine;
 mod timer;
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -35,11 +30,9 @@ pub(crate) struct Request {
     pub generation: u64,
     pub reset: u64,
     pub mode: PollingMode,
-    pub source: PrefixReader,
-    pub now_ms: f64,
+    pub source: CountReader,
     pub running: bool,
     pub revision: u64,
-    pub pause_ms: Option<f64>,
 }
 
 impl Request {
@@ -60,12 +53,17 @@ pub(crate) struct Frame {
     pub metrics: PollingMetrics,
     pub logical_ms: f64,
     pub revision: u64,
-    pub received_sequence: u64,
+    pub source_sequence: u64,
     pub observed_at: Option<Instant>,
     pub running: bool,
     pub observation: u64,
     #[cfg(any(test, feature = "ui-restoration-probe"))]
     pub processed: usize,
+    #[cfg(any(test, feature = "ui-restoration-probe"))]
+    pub rate_window: Option<(
+        clicksync_core::polling::CountObservation,
+        clicksync_core::polling::CountObservation,
+    )>,
     #[cfg(any(test, feature = "ui-restoration-probe"))]
     pub sample_hz: u32,
     #[cfg(any(test, feature = "ui-restoration-probe"))]
@@ -115,191 +113,98 @@ struct Mailbox {
 #[derive(Default)]
 struct State {
     owner: Option<Owner>,
-    processed: usize,
-    segment: u32,
-    engine: PollingEngine,
-    phase: Option<CapturePhase>,
+    engine: CountEngine,
     observation: u64,
-    sampled_at: Option<f64>,
-    history: Arc<[HistoryPoint]>,
-    metrics: PollingMetrics,
-    logical_ms: f64,
-    pending: Option<Checkpoint>,
-    received_sequence: u64,
+    last_sequence: u64,
     observed_at: Option<Instant>,
-    pause_ms: Option<f64>,
+    history: Arc<[HistoryPoint]>,
+    processed: usize,
+    active_segment: u64,
+    waiting_since: Option<Instant>,
 }
 
 impl State {
-    fn sample(
-        &mut self,
-        request: &Request,
-        prefix: &SessionPrefix,
-        checkpoint: Option<Checkpoint>,
-        now: Instant,
-        cancel: &AtomicBool,
-    ) -> Option<Frame> {
-        if prefix.generation != request.generation {
-            return None;
-        }
+    fn sample(&mut self, request: &Request, point: Option<Observation>, now: Instant) -> Frame {
         if self.owner != Some(request.owner()) {
             *self = Self::default();
             self.owner = Some(request.owner());
-            self.engine.set_mode(request.mode);
-            self.engine.set_history_interval(1.0);
         }
-        if request.pause_ms != self.pause_ms {
-            if let Some(time) = request.pause_ms {
-                self.engine.end_segment(time);
+        let status = request.source.status();
+        let running = request.running
+            && status.as_ref().is_some_and(|s| {
+                s.generation == request.generation && s.phase == Phase::Collecting
+            });
+        if running {
+            let segment = status.as_ref().unwrap().segment;
+            if self.active_segment != segment {
+                self.active_segment = segment;
+                self.waiting_since = Some(now);
+                self.observed_at = None;
+                self.engine.unavailable(RateStatus::WarmingUp);
             }
-            self.pause_ms = request.pause_ms;
-        }
-        let running = request.running && prefix.phase == CapturePhase::Collecting;
-        if !running {
-            if self.phase == Some(CapturePhase::Collecting) {
-                self.engine.end_segment(request.now_ms);
-            }
-            self.phase = Some(CapturePhase::Paused);
-            self.pending = None;
-        } else {
-            self.phase = Some(CapturePhase::Collecting);
-            if let Some(mark) = checkpoint.filter(|c| c.generation == request.generation) {
-                self.metrics.dropped_packets =
-                    self.metrics.dropped_packets.max(mark.dropped_packets);
-            }
-            if self.pending.is_none() {
-                self.pending = checkpoint.filter(|c| c.generation == request.generation);
-            }
-            let previous_status = self.metrics.status;
-            // Publication cadence may temporarily trail the next source barrier.
-            // Keep the last certified frame until it ages out; never turn normal
-            // one-batch latency into gaps, zeroes or a new observation.
-            let mut status = if self
-                .observed_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= MAX_OBSERVATION_AGE)
-            {
-                previous_status
-            } else {
-                RateStatus::Delayed
-            };
-            if !prefix.complete
-                || checkpoint.is_some_and(|c| c.generation == request.generation && !c.complete)
-            {
-                self.pending = None;
-                status = RateStatus::Incomplete;
-            } else if let Some(mark) = self.pending {
-                let time = mark.ticks as f64 * 1000.0 / mark.frequency as f64;
-                let latest_segment = prefix
-                    .datasets
-                    .first()
-                    .and_then(|(_, d)| d.segments().last());
-                if !mark.active
-                    || latest_segment.is_some_and(|s| s.started_at_raw_capture_ticks > mark.ticks)
-                {
-                    self.pending = None;
-                    status = RateStatus::WarmingUp;
-                } else if prefix.received_sequence >= mark.sequence {
-                    if let Some((_, dataset)) = prefix.datasets.first() {
-                        while let Some(event) = dataset.event_at(self.processed) {
-                            if event.capture_sequence > mark.capture_sequence {
-                                break;
-                            }
-                            if self.processed.is_multiple_of(4096) && cancel.load(Ordering::Acquire)
-                            {
-                                return None;
-                            }
-                            let time = event.raw_capture_ticks as f64 * 1000.0
-                                / dataset.timestamp_frequency() as f64;
-                            if self.segment != event.session_segment_id {
-                                let started =
-                                    dataset.segment(event.session_segment_id).map_or(time, |s| {
-                                        s.started_at_raw_capture_ticks as f64 * 1000.0
-                                            / dataset.timestamp_frequency() as f64
-                                    });
-                                self.engine.begin_segment(started);
-                                self.segment = event.session_segment_id;
-                            }
-                            self.engine.push(time, event.raw_delta_x, event.raw_delta_y);
-                            self.processed += 1;
-                        }
-                        // Resume can have no reports yet. Its old window must not become live again.
-                        if let Some(segment) = latest_segment
-                            && self.segment != segment.segment_id
-                        {
-                            self.engine.begin_segment(
-                                segment.started_at_raw_capture_ticks as f64 * 1000.0
-                                    / dataset.timestamp_frequency() as f64,
-                            );
-                            self.segment = segment.segment_id;
-                        }
-                    }
-                    self.pending = None;
-                    self.received_sequence = mark.sequence;
-                    self.observed_at = Some(mark.observed);
-                    if now
-                        .max(Instant::now())
-                        .saturating_duration_since(mark.observed)
-                        <= MAX_OBSERVATION_AGE
+            if let Some(p) = point.filter(|p| {
+                p.count.generation == request.generation
+                    && status
+                        .as_ref()
+                        .is_some_and(|s| s.segment == p.count.segment)
+                    && p.count.sequence > self.last_sequence
+            }) {
+                self.last_sequence = p.count.sequence;
+                self.observed_at = Some(p.observed);
+                self.processed = p.count.total as usize;
+                if now.saturating_duration_since(p.observed) <= MAX_OBSERVATION_AGE {
+                    if self.engine.observe(p.count)
+                        && self.engine.metrics().status == RateStatus::Valid
                     {
-                        self.metrics = self.engine.metrics(time, self.metrics.dropped_packets);
-                        status = self.metrics.status;
-                        self.logical_ms = self.engine.logical_now(time);
-                        if status == RateStatus::Valid
-                            && self.sampled_at.is_none_or(|previous| time > previous)
-                        {
-                            let history = self.engine.history_frame(time).0;
-                            if history.back().is_some_and(|p| p.observed_ms == time) {
-                                self.history = history.iter().copied().collect();
-                            }
-                        }
-                        self.sampled_at = Some(time);
-                    } else {
-                        status = RateStatus::Delayed;
+                        self.history = self.engine.history().iter().copied().collect();
                     }
+                } else {
+                    self.engine.unavailable(RateStatus::Delayed);
                 }
             }
-            if status != RateStatus::Valid {
-                if previous_status == RateStatus::Valid {
-                    self.engine.break_history();
-                }
-                self.metrics.current_rate = None;
-                self.metrics.empty_packet_percent = None;
+            if self
+                .observed_at
+                .or(self.waiting_since)
+                .is_some_and(|t| now.saturating_duration_since(t) > MAX_OBSERVATION_AGE)
+            {
+                self.engine.unavailable(RateStatus::Delayed);
             }
-            self.metrics.status = status;
+        }
+        if request.running && status.as_ref().is_some_and(|s| s.error.is_some()) {
+            self.engine.unavailable(RateStatus::Incomplete);
         }
         self.observation += 1;
-        Some(Frame {
+        Frame {
             owner: request.owner(),
             history: self.history.clone(),
-            metrics: self.metrics.clone(),
-            logical_ms: self.logical_ms,
+            metrics: self.engine.metrics().clone(),
+            logical_ms: self.engine.logical_ms(),
             revision: request.revision,
-            received_sequence: self.received_sequence,
+            source_sequence: self.last_sequence,
             observed_at: self.observed_at,
             running: running
                 && matches!(
-                    self.metrics.status,
+                    self.engine.metrics().status,
                     RateStatus::Valid | RateStatus::WarmingUp
                 ),
             observation: self.observation,
             #[cfg(any(test, feature = "ui-restoration-probe"))]
             processed: self.processed,
             #[cfg(any(test, feature = "ui-restoration-probe"))]
+            rate_window: self.engine.rate_window(),
+            #[cfg(any(test, feature = "ui-restoration-probe"))]
             sample_hz: SAMPLE_HZ,
             #[cfg(any(test, feature = "ui-restoration-probe"))]
             high_resolution_timer: false,
             #[cfg(any(test, feature = "ui-restoration-probe"))]
             execution_intervals_ms: Arc::from([]),
-        })
+        }
     }
 }
 
-/// One active source, one replaceable request, one latest publication. Timer
-/// overruns skip deadlines; they never enqueue work or replay a fixed prefix.
 pub(crate) struct Worker {
     mailbox: Arc<Mutex<Mailbox>>,
     wake: Arc<timer::Waiter>,
-    cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -307,10 +212,8 @@ impl Worker {
     pub fn spawn() -> Self {
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let wake = Arc::new(timer::Waiter::new());
-        let cancel = Arc::new(AtomicBool::new(false));
         let shared = mailbox.clone();
         let signal = wake.clone();
-        let cancelled = cancel.clone();
         let thread = thread::Builder::new()
             .name("clicksync-polling-history".into())
             .spawn(move || {
@@ -356,45 +259,35 @@ impl Worker {
                         signal.wait(Some(deadline));
                     };
                     let now = Instant::now();
-                    let checkpoint = request.source.checkpoint();
-                    if let Some(prefix) = request.source.latest()
-                        && let Some(frame) =
-                            state.sample(&request, &prefix, checkpoint, now, &cancelled)
-                    {
+                    let point = request.source.latest();
+                    let frame = state.sample(&request, point, now);
+                    #[cfg(any(test, feature = "ui-restoration-probe"))]
+                    let frame = {
+                        if executions.len() == 4096 {
+                            executions.pop_front();
+                        }
+                        executions.push_back(now);
+                        Frame {
+                            high_resolution_timer: signal.high_resolution,
+                            execution_intervals_ms: executions
+                                .iter()
+                                .zip(executions.iter().skip(1))
+                                .map(|(a, b)| b.duration_since(*a).as_secs_f64() * 1000.0)
+                                .collect(),
+                            ..frame
+                        }
+                    };
+                    // Build the frame (including probe arrays) before taking the UI mailbox.
+                    let frame = Arc::new(frame);
+                    let retired = {
                         let mut slot = shared.lock().unwrap();
                         if slot.epoch == ticket && !slot.closing {
-                            let changed = slot.latest.as_ref().is_none_or(|old| {
-                                old.observation != frame.observation || old.running != frame.running
-                            });
-                            if changed {
-                                #[cfg(any(test, feature = "ui-restoration-probe"))]
-                                let frame = {
-                                    if slot
-                                        .latest
-                                        .as_ref()
-                                        .is_none_or(|old| old.observation != frame.observation)
-                                    {
-                                        if executions.len() == 4096 {
-                                            executions.pop_front();
-                                        }
-                                        executions.push_back(now);
-                                    }
-                                    Frame {
-                                        high_resolution_timer: signal.high_resolution,
-                                        execution_intervals_ms: executions
-                                            .iter()
-                                            .zip(executions.iter().skip(1))
-                                            .map(|(a, b)| {
-                                                b.duration_since(*a).as_secs_f64() * 1000.0
-                                            })
-                                            .collect(),
-                                        ..frame
-                                    }
-                                };
-                                slot.latest = Some(Arc::new(frame));
-                            }
+                            slot.latest.replace(frame)
+                        } else {
+                            None
                         }
-                    }
+                    };
+                    drop(retired);
                     deadline = next_deadline(deadline, sample_interval(), Instant::now());
                 }
             })
@@ -402,7 +295,6 @@ impl Worker {
         Self {
             mailbox,
             wake,
-            cancel,
             thread: Some(thread),
         }
     }
@@ -448,7 +340,6 @@ impl Worker {
     }
 
     pub fn shutdown(&mut self) {
-        self.cancel.store(true, Ordering::Release);
         {
             let mut slot = self.mailbox.lock().unwrap();
             slot.closing = true;
@@ -496,11 +387,12 @@ impl Frame {
             },
             logical_ms: time,
             revision: 0,
-            received_sequence: 1,
+            source_sequence: 1,
             observed_at: Some(Instant::now()),
             running: true,
             observation: 1,
             processed: 1,
+            rate_window: None,
             sample_hz: SAMPLE_HZ,
             high_resolution_timer: false,
             execution_intervals_ms: Arc::from([]),
@@ -509,399 +401,199 @@ impl Frame {
 }
 
 #[cfg(test)]
-mod tests {
+mod count_tests {
     use super::*;
-    use clicksync_core::{
-        RawMouseMovementMode, RawMouseRecord, Session, SessionConfig, SessionMetadata,
-        SharedByteBudget,
-    };
-
-    fn session() -> Session {
-        let mut s = Session::new(
-            SessionConfig {
-                timestamp_frequency: 1_000_000,
-                ..Default::default()
-            },
-            SharedByteBudget::new(4 * 1024 * 1024 * 1024),
-            SessionMetadata::default(),
-        )
-        .unwrap();
-        s.begin_collecting(1_000_000, true, false).unwrap();
-        s
-    }
-    fn append(session: &mut Session, time: u64) {
-        let sequence = session.event_count() as u64 + 1;
-        session
-            .append(RawMouseRecord::new(
-                1,
-                0,
-                time * 1000,
-                sequence,
-                sequence,
-                RawMouseMovementMode::Relative,
-            ))
+    use clicksync_capture::{polling::Command, runtime::CaptureRuntime};
+    use clicksync_core::{polling::CountObservation, protocol::CaptureSource};
+    fn fixture() -> (CaptureRuntime, Request) {
+        let (mut runtime, _) = CaptureRuntime::spawn(true).unwrap();
+        runtime
+            .polling_command(
+                Command::Start {
+                    generation: 1,
+                    device: 1,
+                    source: CaptureSource::Replay {
+                        records_per_device: 8000,
+                        reports_per_second: 8000,
+                        real_time: false,
+                    },
+                },
+                runtime.shared().permit.ticket(),
+            )
             .unwrap();
-    }
-    fn prefix(s: &mut Session, phase: CapturePhase) -> Arc<SessionPrefix> {
-        Arc::new(SessionPrefix {
-            generation: 1,
-            received_sequence: s.event_count() as u64,
-            received_records: s.event_count() as u64,
-            phase,
-            complete: true,
-            datasets: vec![(1, Arc::new(s.snapshot().unwrap()))],
-        })
-    }
-    fn request(p: Arc<SessionPrefix>) -> Request {
-        Request {
+        let request = Request {
             receiver: 1,
             generation: 1,
             reset: 0,
             mode: PollingMode::MotionReportRate,
-            source: PrefixReader::controlled(p),
-            now_ms: 1000.0,
+            source: runtime.polling_reader(),
             running: true,
             revision: 0,
-            pause_ms: None,
-        }
-    }
-    fn mark(p: &SessionPrefix, time: f64, now: Instant) -> Checkpoint {
-        Checkpoint {
-            generation: p.generation,
-            sequence: p.received_sequence,
-            capture_sequence: p.received_sequence,
-            ticks: (time * 1000.0) as u64,
-            frequency: 1_000_000,
-            active: true,
-            complete: p.complete,
-            dropped_packets: 0,
-            observed: now,
-        }
-    }
-    fn sample(state: &mut State, request: &Request, prefix: &SessionPrefix, time: f64) -> Frame {
-        let now = Instant::now();
-        state
-            .sample(
-                request,
-                prefix,
-                Some(mark(prefix, time, now)),
-                now,
-                &AtomicBool::new(false),
-            )
-            .unwrap()
-    }
-    #[test]
-    fn one_twenty_hz_late_deadlines_do_not_backfill() {
-        let start = Instant::now();
-        let period = sample_interval();
-        assert_eq!(period, Duration::from_nanos(8_333_333));
-        for missed in [0, 1, 7, 120] {
-            assert_eq!(
-                next_deadline(
-                    start,
-                    period,
-                    start + period * missed + Duration::from_millis(1)
-                ),
-                start + period * (missed + 1)
-            );
-        }
-    }
-    #[test]
-    fn one_owner_measures_each_report_once_and_never_invents_warmup_points() {
-        for hz in [60, 120] {
-            let mut s = session();
-            let r = request(prefix(&mut s, CapturePhase::Collecting));
-            let mut state = State::default();
-            let mut next = 1000;
-            for tick in 0..=hz {
-                let time = 1000.0 + tick as f64 * 1000.0 / hz as f64;
-                while next as f64 <= time {
-                    append(&mut s, next);
-                    next += 1;
-                }
-                let p = prefix(&mut s, CapturePhase::Collecting);
-                let f = sample(&mut state, &r, &p, time);
-                assert_eq!(f.processed, s.event_count());
-                let duplicate = sample(&mut state, &r, &p, time);
-                assert!(Arc::ptr_eq(&f.history, &duplicate.history));
-                assert!(f.history.iter().all(|p| p.observed_ms >= 1310.0));
-                if tick == hz {
-                    assert_eq!(f.metrics.current_rate, Some(1000));
-                    assert_eq!(f.metrics.peak_rate, 1000);
-                }
-            }
-        }
-    }
-    #[test]
-    fn backlog_staleness_and_integrity_are_not_zero_rates() {
-        let mut s = session();
-        for t in 1000..=1400 {
-            append(&mut s, t);
-        }
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let r = request(p.clone());
-        let mut state = State::default();
-        let good = sample(&mut state, &r, &p, 1400.0);
-        assert_eq!(good.metrics.current_rate, Some(1000));
-        let now = Instant::now();
-        let mut pending = mark(&p, 1420.0, now);
-        pending.sequence += 1;
-        let holding = state
-            .sample(&r, &p, Some(pending), now, &AtomicBool::new(false))
-            .unwrap();
-        assert_eq!(holding.metrics, good.metrics);
-        assert!(Arc::ptr_eq(&good.history, &holding.history));
-        let delayed = state
-            .sample(
-                &r,
-                &p,
-                None,
-                now + Duration::from_millis(51),
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-        assert_eq!(delayed.metrics.status, RateStatus::Delayed);
-        assert_eq!(delayed.metrics.current_rate, None);
-        assert!(Arc::ptr_eq(&good.history, &delayed.history));
-        append(&mut s, 1420);
-        let caught = prefix(&mut s, CapturePhase::Collecting);
-        let stale = state
-            .sample(
-                &r,
-                &caught,
-                None,
-                now + Duration::from_millis(60),
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-        assert_eq!(stale.metrics.status, RateStatus::Delayed);
-        assert_eq!(stale.metrics.current_rate, None);
-        let resumed = sample(&mut state, &r, &caught, 1430.0);
-        assert_eq!(resumed.metrics.current_rate, Some(903));
-        assert_ne!(
-            resumed.history.last().unwrap().segment,
-            good.history.last().unwrap().segment
-        );
-        let mut incomplete = (*caught).clone();
-        incomplete.complete = false;
-        let failed = sample(&mut state, &r, &incomplete, 1440.0);
-        assert_eq!(failed.metrics.status, RateStatus::Incomplete);
-        assert_eq!(failed.metrics.current_rate, None);
-    }
-    #[test]
-    fn certified_silence_reaches_zero_after_one_window_without_new_reports() {
-        let mut s = session();
-        for index in 0..=3200 {
-            let sequence = index + 1;
-            s.append(RawMouseRecord::new(
-                1,
-                0,
-                1_000_000 + index * 250,
-                sequence,
-                sequence,
-                RawMouseMovementMode::Relative,
-            ))
-            .unwrap();
-        }
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let r = request(p.clone());
-        let mut state = State::default();
-        // A fixed prefix can still certify silence with fresh source checkpoints.
-        for elapsed in (0..=400).step_by(10) {
-            let time = 1800.0 + f64::from(elapsed);
-            let expected = 4000.0 * f64::from((300 - elapsed).max(0)) / 300.0;
-            let frame = sample(&mut state, &r, &p, time);
-            assert_eq!(frame.metrics.status, RateStatus::Valid);
-            assert_eq!(
-                frame.metrics.current_rate,
-                Some(expected.round_ties_even() as i32)
-            );
-            assert_eq!(frame.metrics.peak_rate, 4000);
-            assert_eq!(frame.processed, 3201);
-            let point = frame.history.last().unwrap();
-            assert_eq!(point.observed_ms, time);
-            assert!((point.rate - expected).abs() < 1e-9);
-        }
-    }
-    #[test]
-    fn pause_freezes_the_frame_resume_creates_a_gap_and_reset_rejects_old_owners() {
-        let mut s = session();
-        for t in 1000..=1800 {
-            append(&mut s, t);
-        }
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let mut r = request(p.clone());
-        let mut state = State::default();
-        let live = sample(&mut state, &r, &p, 1800.0);
-        r.running = false;
-        r.now_ms = 1800.0;
-        r.revision += 1;
-        append(&mut s, 1801);
-        let drain = prefix(&mut s, CapturePhase::Collecting);
-        let paused = sample(&mut state, &r, &drain, 2000.0);
-        assert_eq!(paused.metrics, live.metrics);
-        assert_eq!(paused.processed, live.processed);
-        assert!(Arc::ptr_eq(&paused.history, &live.history));
-        let later = sample(&mut state, &r, &drain, 9000.0);
-        assert!(Arc::ptr_eq(&later.history, &paused.history));
-        s.pause();
-        s.begin_collecting(9_000_000, false, false).unwrap();
-        r.running = true;
-        r.revision += 1;
-        let warming = sample(
-            &mut state,
-            &r,
-            &prefix(&mut s, CapturePhase::Collecting),
-            9000.0,
-        );
-        assert_eq!(warming.metrics.status, RateStatus::WarmingUp);
-        assert!(Arc::ptr_eq(&warming.history, &paused.history));
-        for t in 9000..=9400 {
-            append(&mut s, t);
-        }
-        let next = sample(
-            &mut state,
-            &r,
-            &prefix(&mut s, CapturePhase::Collecting),
-            9400.0,
-        );
-        assert_eq!(next.metrics.current_rate, Some(1000));
-        assert_eq!(next.metrics.peak_rate, 1000);
-        assert_eq!(next.history.len(), live.history.len() + 1);
-        assert_eq!(next.history.last().unwrap().logical_ms, 2200.0);
-        assert_ne!(
-            next.history.last().unwrap().segment,
-            live.history.last().unwrap().segment
-        );
-        r.generation = 2;
-        assert!(
-            state
-                .sample(&r, &p, None, Instant::now(), &AtomicBool::new(false))
-                .is_none()
-        );
-        r.generation = 1;
-        r.reset = 1;
-        let reset = sample(
-            &mut state,
-            &r,
-            &prefix(&mut s, CapturePhase::Collecting),
-            9400.0,
-        );
-        assert!(reset.belongs_to(1, 1, 1));
-        assert!(!reset.belongs_to(2, 1, 1));
-        assert_eq!(reset.history.len(), 1);
-    }
-    #[test]
-    fn watermark_excludes_later_same_timestamp_reports() {
-        let mut s = session();
-        for t in 1000..=1400 {
-            append(&mut s, t);
-        }
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let r = request(p.clone());
-        let now = Instant::now();
-        let m = mark(&p, 1400.0, now);
-        append(&mut s, 1400);
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let f = State::default()
-            .sample(&r, &p, Some(m), now, &AtomicBool::new(false))
-            .unwrap();
-        assert_eq!(f.metrics.current_rate, Some(1000));
-        assert_eq!(f.processed, 401);
-        assert_eq!(f.received_sequence, 401);
-    }
-    #[test]
-    fn coalesced_pause_resume_preserves_the_explicit_clock_boundary() {
-        let mut s = session();
-        for t in 1000..=1800 {
-            append(&mut s, t);
-        }
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let mut r = request(p.clone());
-        let mut state = State::default();
-        let live = sample(&mut state, &r, &p, 1800.0);
-        append(&mut s, 1801);
-        s.pause();
-        s.begin_collecting(9_000_000, false, false).unwrap();
-        // The latest-only mailbox can skip the intermediate paused request.
-        r.revision = 2;
-        r.pause_ms = Some(1800.0);
-        r.now_ms = 9000.0;
-        let warming = sample(
-            &mut state,
-            &r,
-            &prefix(&mut s, CapturePhase::Collecting),
-            9000.0,
-        );
-        assert_eq!(warming.metrics.status, RateStatus::WarmingUp);
-        assert_eq!(warming.metrics.peak_rate, live.metrics.peak_rate);
-        assert!(Arc::ptr_eq(&warming.history, &live.history));
-        for t in 9000..=9400 {
-            append(&mut s, t);
-        }
-        let resumed = sample(
-            &mut state,
-            &r,
-            &prefix(&mut s, CapturePhase::Collecting),
-            9400.0,
-        );
-        assert_eq!(resumed.metrics.current_rate, Some(1000));
-        assert_eq!(resumed.history.last().unwrap().logical_ms, 2200.0);
-        assert_ne!(
-            resumed.history.last().unwrap().segment,
-            live.history.last().unwrap().segment
-        );
-    }
-    #[test]
-    fn clear_and_source_replacement_reset_state_but_control_revisions_do_not() {
-        let mut s = session();
-        let p = prefix(&mut s, CapturePhase::Collecting);
-        let mut r = request(p.clone());
-        r.running = false;
-        let mut worker = Worker::spawn();
-        let reader = worker.reader();
-        let configure = |request: &Request| {
-            worker.configure(request.clone());
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                if let Some(frame) = reader.latest()
-                    && frame.revision == request.revision
-                {
-                    break frame;
-                }
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(1));
-            }
         };
-        assert_eq!(configure(&r).observation, 1);
+        (runtime, request)
+    }
+    fn point(time: u64, observed: Instant) -> Observation {
+        Observation {
+            count: CountObservation {
+                generation: 1,
+                segment: 1,
+                sequence: time + 1,
+                ticks: time * 1000,
+                frequency: 1_000_000,
+                started_ticks: 0,
+                paused_ticks: 0,
+                total: time,
+                motion: time,
+            },
+            observed,
+        }
+    }
+    fn warm(state: &mut State, r: &Request, now: Instant) -> Frame {
+        for t in (0..1000).step_by(10) {
+            state.sample(r, Some(point(t, now)), now);
+        }
+        state.sample(r, Some(point(1000, now)), now)
+    }
+    #[test]
+    fn duplicate_stale_and_recovered_observations_do_not_create_burst_peaks() {
+        let (_runtime, r) = fixture();
+        let now = Instant::now();
+        let mut state = State::default();
+        let valid = warm(&mut state, &r, now);
+        assert_eq!(valid.metrics.current_rate, Some(1000));
+        let repeat = state.sample(&r, Some(point(1000, now)), now);
+        assert!(Arc::ptr_eq(&valid.history, &repeat.history));
+        assert_eq!(valid.metrics, repeat.metrics);
+        let late = state.sample(&r, None, now + Duration::from_millis(51));
+        assert_eq!(late.metrics.status, RateStatus::Delayed);
+        assert_eq!(late.metrics.current_rate, None);
+        let recovered = state.sample(&r, Some(point(1100, now)), now);
+        assert_eq!(recovered.metrics.status, RateStatus::Delayed);
+        assert_eq!(recovered.metrics.peak_rate, 1000);
+        let warming = state.sample(&r, Some(point(1110, now)), now);
+        assert_eq!(warming.metrics.status, RateStatus::WarmingUp);
+    }
+    #[test]
+    fn pause_resume_and_old_segments_preserve_only_the_frozen_result() {
+        let (mut runtime, mut r) = fixture();
+        let now = Instant::now();
+        let mut state = State::default();
+        let live = warm(&mut state, &r, now);
+        r.running = false;
+        r.revision = 1;
+        let paused = state.sample(&r, Some(point(1010, now)), now);
+        assert_eq!(paused.metrics, live.metrics);
+        assert!(Arc::ptr_eq(&paused.history, &live.history));
+        runtime.polling_command(Command::Pause, 0).unwrap();
+        runtime
+            .polling_command(Command::Resume, runtime.shared().permit.ticket())
+            .unwrap();
+        r.running = true;
+        r.revision = 2;
+        let rejected = state.sample(&r, Some(point(1020, now)), now);
+        assert_eq!(rejected.source_sequence, 1001);
+        assert_eq!(rejected.metrics.status, RateStatus::WarmingUp);
+        let mut fresh = point(5000, now);
+        fresh.count.segment = 2;
+        fresh.count.started_ticks = 5_000_000;
+        fresh.count.paused_ticks = 4_000_000;
+        fresh.count.total = 0;
+        fresh.count.motion = 0;
+        let resumed = state.sample(&r, Some(fresh), now);
+        assert_eq!(resumed.logical_ms, 1000.0);
+        assert_eq!(resumed.metrics.peak_rate, 1000);
+        r.reset = 1;
+        r.generation = 2;
+        let retired = state.sample(&r, Some(fresh), now);
+        assert_eq!(retired.source_sequence, 0);
+        assert!(retired.history.is_empty());
+        assert!(!retired.belongs_to(1, 1, 0));
+    }
+    #[test]
+    fn silence_and_window_endpoints_use_cumulative_counts_not_display_queries() {
+        let (_runtime, r) = fixture();
+        let now = Instant::now();
+        let mut state = State::default();
+        warm(&mut state, &r, now);
+        let mut last = None;
+        for t in (1010..=1310).step_by(10) {
+            let mut p = point(t, now);
+            p.count.total = 1000;
+            p.count.motion = 1000;
+            last = Some(state.sample(&r, Some(p), now));
+        }
+        let frame = last.unwrap();
+        assert_eq!(frame.metrics.current_rate, Some(0));
+        assert_eq!(frame.processed, 1000);
+        assert_eq!(frame.sample_hz, 120);
+        assert!(!frame.high_resolution_timer);
+        assert!(frame.execution_intervals_ms.is_empty());
+        let (a, b) = frame.rate_window.unwrap();
+        assert_eq!(a.motion, b.motion);
+        assert_eq!(frame.metrics.peak_rate, 1000);
+    }
+
+    #[test]
+    fn coalesced_pauses_use_source_totals_without_a_ui_pause_configuration() {
+        let (mut runtime, r) = fixture();
+        let now = Instant::now();
+        let mut state = State::default();
+        let original = warm(&mut state, &r, now);
+        for _ in 0..2 {
+            runtime.polling_command(Command::Pause, 0).unwrap();
+            runtime
+                .polling_command(Command::Resume, runtime.shared().permit.ticket())
+                .unwrap();
+        }
+        // Neither paused configuration nor segment 2 was sampled.
+        let mut fresh = point(5000, now);
+        fresh.count.segment = 3;
+        fresh.count.started_ticks = 5_000_000;
+        fresh.count.paused_ticks = 4_000_000;
+        fresh.count.total = 0;
+        fresh.count.motion = 0;
+        let resumed = state.sample(&r, Some(fresh), now);
+        assert_eq!(resumed.logical_ms, original.logical_ms);
+        assert_eq!(resumed.metrics.status, RateStatus::WarmingUp);
+        assert_eq!(resumed.metrics.peak_rate, original.metrics.peak_rate);
+        assert_eq!(resumed.revision, original.revision);
+    }
+    #[test]
+    fn mailbox_retires_receivers_sources_and_revisions_without_reusing_publications() {
+        let (_runtime, mut r) = fixture();
+        let mut worker = Worker::spawn();
+        worker.configure(r.clone());
+        let initial = worker.mailbox.lock().unwrap().state_epoch;
         r.revision += 1;
-        assert_eq!(configure(&r).observation, 2);
-        worker.clear(2);
-        assert!(reader.latest().is_some());
+        worker.configure(r.clone());
+        assert_eq!(worker.mailbox.lock().unwrap().state_epoch, initial);
+        r.receiver = 2;
+        worker.configure(r.clone());
+        assert!(worker.mailbox.lock().unwrap().state_epoch > initial);
+        let epoch = worker.mailbox.lock().unwrap().state_epoch;
+        r.source = CountReader::new(Arc::new(clicksync_capture::CaptureShared::default()));
+        worker.configure(r.clone());
+        assert!(worker.mailbox.lock().unwrap().state_epoch > epoch);
         worker.clear(1);
-        assert!(reader.latest().is_none());
-        r.revision += 1;
-        assert_eq!(configure(&r).observation, 1);
-        r.revision += 1;
-        assert_eq!(configure(&r).observation, 2);
-        r.source = PrefixReader::controlled(p);
-        r.revision += 1;
-        assert_eq!(configure(&r).observation, 1);
+        assert!(worker.mailbox.lock().unwrap().request.is_some());
+        worker.clear(2);
+        assert!(worker.reader().latest().is_none());
+        assert!(worker.mailbox.lock().unwrap().request.is_none());
         worker.shutdown();
     }
+
     #[test]
-    fn bounded_worker_publication_rejects_revision_and_receiver_changes() {
-        let mut s = session();
-        let mut r = request(prefix(&mut s, CapturePhase::Collecting));
+    fn paused_worker_sleeps_and_rejects_retired_receiver_publications() {
+        let (_runtime, mut r) = fixture();
+        r.running = false;
         let mut worker = Worker::spawn();
         let reader = worker.reader();
-        worker.configure(r.clone());
-        let wait = |revision, receiver| {
+        let wait = |receiver, revision| {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 if let Some(f) = reader.latest()
-                    && f.revision == revision
                     && f.belongs_to(receiver, 1, 0)
+                    && f.revision == revision
                 {
                     break f;
                 }
@@ -909,29 +601,19 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         };
-        let f = wait(0, 1);
-        assert_eq!(f.metrics.status, RateStatus::Delayed);
-        assert!(f.history.is_empty());
-        assert_eq!(f.sample_hz, SAMPLE_HZ);
-        assert_eq!(f.high_resolution_timer, worker.wake.high_resolution);
-        assert!(
-            f.execution_intervals_ms
-                .iter()
-                .all(|dt| *dt > 0.0 && dt.is_finite())
-        );
-        r.running = false;
-        r.revision = 1;
         worker.configure(r.clone());
-        let f = wait(1, 1);
-        assert!(!f.running);
-        let observation = f.observation;
+        let frozen = wait(1, 0);
+        assert!(!frozen.running);
         thread::sleep(Duration::from_millis(30));
-        assert_eq!(reader.latest().unwrap().observation, observation);
+        assert!(Arc::ptr_eq(&frozen, &reader.latest().unwrap()));
         worker.clear(1);
         assert!(reader.latest().is_none());
         r.receiver = 2;
+        r.revision = 1;
         worker.configure(r);
-        assert!(!wait(1, 2).belongs_to(1, 1, 0));
+        let current = wait(2, 1);
+        assert_eq!(current.observation, 1);
+        assert!(!current.belongs_to(1, 1, 0));
         worker.shutdown();
         assert!(reader.latest().is_none());
     }

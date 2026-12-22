@@ -430,7 +430,7 @@ impl GpuiHost {
             };
             animated |= moving;
             cards = cards.child(
-                panel(palette, 14.0)
+                panel(palette, design::RADIUS_SURFACE)
                     .top(px(offset))
                     .min_w_0()
                     .h_full()
@@ -520,7 +520,7 @@ impl GpuiHost {
                 host.reset_key_statistics();
                 cx.notify();
             }));
-        let threshold = panel(palette, 14.0)
+        let threshold = panel(palette, design::RADIUS_SURFACE)
             .px(px(20.0))
             .py(px(14.0))
             .flex_shrink_0()
@@ -568,7 +568,7 @@ impl GpuiHost {
             )
             .child(reset);
 
-        let mut wheel = panel(palette, 14.0)
+        let mut wheel = panel(palette, design::RADIUS_SURFACE)
             .w(px(156.0))
             .p(px(16.0))
             .flex_shrink_0()
@@ -593,7 +593,7 @@ impl GpuiHost {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .rounded(px(8.0))
+                    .rounded(design::radius(design::RADIUS_CONTROL))
                     .bg(tint(palette.panel, palette.selected, glow))
                     .flex()
                     .flex_col()
@@ -729,7 +729,7 @@ impl GpuiHost {
         } else {
             28.0
         };
-        let custom = panel(palette, 14.0)
+        let custom = panel(palette, design::RADIUS_SURFACE)
             .flex_1()
             .min_w_0()
             .p(px(24.0))
@@ -978,22 +978,14 @@ impl GpuiHost {
                     .relative()
                     .top(px(offset))
                     .h_full()
-                    .rounded(px(8.0))
+                    .rounded(design::radius(design::RADIUS_CONTROL))
                     .px(px(16.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .border_1()
-                    .border_color(rgb(if primary {
-                        palette.accent
-                    } else {
-                        palette.hairline
-                    }))
-                    .bg(rgb(if primary {
-                        palette.accent
-                    } else {
-                        palette.panel
-                    }))
+                    .border_color(gpui::transparent_black())
+                    .when(primary, |surface| surface.bg(rgb(palette.accent)))
                     .group_hover(id, move |style| {
                         style.bg(rgb(if primary {
                             palette.accent_hover
@@ -1002,22 +994,18 @@ impl GpuiHost {
                         }))
                     })
                     .group_active(id, move |style| {
-                        style
-                            .bg(rgb(if primary {
-                                palette.accent
-                            } else {
-                                palette.selected
-                            }))
-                            .opacity(0.88)
+                        style.bg(rgb(if primary {
+                            palette.accent
+                        } else {
+                            palette.control_selected
+                        }))
                     })
                     .when(pressed, |surface| {
-                        surface
-                            .bg(rgb(if primary {
-                                palette.accent
-                            } else {
-                                palette.selected
-                            }))
-                            .opacity(0.88)
+                        surface.bg(rgb(if primary {
+                            palette.accent
+                        } else {
+                            palette.control_selected
+                        }))
                     })
                     .child(
                         label(
@@ -1190,7 +1178,7 @@ fn metric_row(title: &str, value: String, palette: design::Palette, size: f32) -
 fn panel(palette: design::Palette, radius: f32) -> Div {
     div()
         .relative()
-        .rounded(px(radius))
+        .rounded(design::radius(radius))
         .border_1()
         .border_color(rgb(palette.hairline))
         .bg(rgb(palette.panel))

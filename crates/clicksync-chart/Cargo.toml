@@ -6,6 +6,9 @@ rust-version = "1.94"
 license = "MIT"
 publish = false
 
+[features]
+resource-probe = []
+
 [dependencies]
 clicksync-core = { path = "../clicksync-core" }
 serde = { version = "=1.0.229", features = ["derive"] }

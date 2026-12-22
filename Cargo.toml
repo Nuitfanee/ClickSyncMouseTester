@@ -11,3 +11,12 @@ exclude = ["vendor/gpui-0.2.2"]
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui-0.2.2" }
+
+# Distribution-only whole-program optimization. Keep release runtime semantics,
+# speed optimization and unwinding; do not trade capture performance for size.
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

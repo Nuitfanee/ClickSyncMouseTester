@@ -14,9 +14,11 @@ desktop.ini
 # Local documentation and development workflow
 *.md
 !/README.md
-!/README.zh-CN.md
+!/README.en.md
 *.rst
-/docs/
+/docs/*
+!/docs/user-guide.md
+!/docs/user-guide.zh-CN.md
 /plans/
 /scripts/
 /.github/

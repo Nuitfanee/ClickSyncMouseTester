@@ -70,6 +70,9 @@ pub(super) fn drive_motion(
     let ControlTransport::Local(runtime) = transport else {
         return Err("motion observation is not part of the external wire protocol".into());
     };
+    if runtime.shared().polling.status().is_some() {
+        return Err("reset count capture before arming record motion".into());
+    }
     state
         .lock()
         .expect("application status lock")

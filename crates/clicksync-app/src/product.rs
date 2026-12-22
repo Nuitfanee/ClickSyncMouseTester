@@ -1,5 +1,6 @@
 use crate::backend::{CapturePhase, SessionPrefix};
 pub mod performance_analysis;
+pub mod performance_layout;
 pub mod performance_summary;
 pub(crate) mod polling_stream;
 use clicksync_chart::{
@@ -71,6 +72,7 @@ impl Page {
     }
 }
 pub const DEFAULT_MONITORS: [usize; 3] = [5, 0, 1];
+pub const MAX_MONITORS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,8 +82,12 @@ pub struct Settings {
     pub cpi: i32,
     pub target_cpi: i32,
     pub performance_b_cpi: i32,
+    pub performance_dual: bool,
+    pub performance_logical: bool,
     pub follow_window_ms: f64,
     pub monitor_metrics: Vec<usize>,
+    pub performance_layout: performance_layout::PerformanceLayout,
+    pub performance_plot_preferences: performance_analysis::DetailPlotPreferences,
     pub trend_ms: f64,
     pub timing_ms: f64,
     pub mouse_threshold_ms: f64,
@@ -95,8 +101,12 @@ impl Default for Settings {
             cpi: 800,
             target_cpi: 800,
             performance_b_cpi: 800,
+            performance_dual: false,
+            performance_logical: false,
             follow_window_ms: 800.0,
             monitor_metrics: DEFAULT_MONITORS.to_vec(),
+            performance_layout: Default::default(),
+            performance_plot_preferences: Default::default(),
             trend_ms: 12.0,
             timing_ms: 75.0,
             mouse_threshold_ms: 80.0,
@@ -119,11 +129,11 @@ impl Settings {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        settings.monitor_metrics = DEFAULT_MONITORS.to_vec();
         settings.validate();
         settings
     }
     pub fn validate(&mut self) {
+        self.performance_layout.validate();
         if self.cpi <= 0 {
             self.cpi = 800;
         }
@@ -137,9 +147,13 @@ impl Settings {
         self.follow_window_ms = 800.0;
         self.trend_ms = 12.0;
         self.timing_ms = 75.0;
-        let mut metrics = Vec::new();
+        let mut metrics = Vec::with_capacity(self.monitor_metrics.len().min(MAX_MONITORS));
         for index in &self.monitor_metrics {
-            if *index < METRICS.len() && *index != 11 && !metrics.contains(index) {
+            if metrics.len() < MAX_MONITORS
+                && *index < METRICS.len()
+                && *index != 11
+                && !metrics.contains(index)
+            {
                 metrics.push(*index);
             }
         }
@@ -160,11 +174,7 @@ impl Settings {
     ) -> ChartParameters {
         let index = index % METRICS.len();
         let histogram = histogram && supports_histogram(index);
-        let metric = match (index, histogram) {
-            (17, true) => Metric::DeltaMagnitude,
-            (19, true) => Metric::VelocityMagnitude,
-            _ => METRICS[index].0,
-        };
+        let (metric, _, _) = plot_metric(index, histogram);
         let mut parameters = ChartParameters::new(metric);
         parameters.cpi = Some(self.cpi as f64);
         parameters.parameter_version = version;
@@ -177,7 +187,7 @@ impl Settings {
             clicksync_chart::AnalysisOptions::new(self.trend_ms, 3, self.timing_ms, 7, 0.1, 60.0);
         parameters.histogram =
             (histogram && parameters.metric != Metric::Trajectory).then_some(HistogramSpec {
-                policy: HistogramPolicy::Automatic,
+                policy: HistogramPolicy::Adaptive,
                 scale: HistogramScale::Percent,
             });
         parameters
@@ -196,15 +206,15 @@ fn default_english() -> bool {
     }
 }
 pub const METRICS: [(Metric, &str, &str); 20] = [
-    (Metric::Count(Axis::X), "X 计数", "X counts"),
-    (Metric::Count(Axis::Y), "Y 计数", "Y counts"),
-    (Metric::DeltaMagnitude, "位移大小", "Delta magnitude"),
-    (Metric::CountTrend(Axis::X), "X 趋势", "X trend"),
-    (Metric::CountTrend(Axis::Y), "Y 趋势", "Y trend"),
+    (Metric::Count(Axis::X), "水平位移计数 ΔX", "Displacement ΔX"),
+    (Metric::Count(Axis::Y), "垂直位移计数 ΔY", "Displacement ΔY"),
+    (Metric::DeltaMagnitude, "步长", "Step length"),
+    (Metric::CountTrend(Axis::X), "ΔX 趋势", "ΔX trend"),
+    (Metric::CountTrend(Axis::Y), "ΔY 趋势", "ΔY trend"),
     (Metric::Interval, "报告时间间隔", "Report interval"),
-    (Metric::RawFrequency, "原始频率", "Raw frequency"),
+    (Metric::RawFrequency, "原始回报率", "Raw polling rate"),
     (Metric::IntervalTrend, "间隔趋势", "Interval trend"),
-    (Metric::Frequency, "报告频率", "Report frequency"),
+    (Metric::Frequency, "回报率", "Polling rate"),
     (Metric::Cumulative(Axis::X), "X 累计", "X cumulative"),
     (Metric::Cumulative(Axis::Y), "Y 累计", "Y cumulative"),
     (Metric::Trajectory, "轨迹", "Trajectory"),
@@ -213,10 +223,26 @@ pub const METRICS: [(Metric, &str, &str); 20] = [
     (Metric::Velocity(Axis::Y), "Y 速度", "Y velocity"),
     (Metric::VelocityMagnitude, "速度大小", "Velocity magnitude"),
     (Metric::PathSpeed, "路径速度", "Path speed"),
-    (Metric::Count(Axis::X), "XY 计数", "XY counts"),
+    (Metric::Count(Axis::X), "双轴位移计数 ΔX/ΔY", "Displacement ΔX/ΔY"),
     (Metric::Cumulative(Axis::X), "XY 累计", "XY cumulative"),
     (Metric::Velocity(Axis::X), "XY 速度", "XY velocity"),
 ];
+pub(crate) fn plot_metric(index: usize, histogram: bool) -> (Metric, &'static str, &'static str) {
+    // A distribution of a paired vector uses its magnitude.
+    METRICS[match (index, histogram) {
+        (17, true) => 2,
+        (19, true) => 15,
+        _ => index,
+    }]
+}
+
+pub(crate) fn axis_symbols(metric: Metric) -> [&'static str; 2] {
+    match metric {
+        Metric::Count(_) | Metric::CountTrend(_) => ["ΔX", "ΔY"],
+        _ => ["X", "Y"],
+    }
+}
+
 pub fn secondary_metric(index: usize, histogram: bool) -> Option<Metric> {
     if histogram && supports_histogram(index) {
         return None;
@@ -228,7 +254,7 @@ pub fn secondary_metric(index: usize, histogram: bool) -> Option<Metric> {
         _ => None,
     }
 }
-fn supports_histogram(index: usize) -> bool {
+pub(crate) fn supports_histogram(index: usize) -> bool {
     index != 18 && METRICS[index % METRICS.len()].0 != Metric::Trajectory
 }
 pub fn plot_kind(index: usize, style: usize, histogram: bool) -> PlotKind {
@@ -608,23 +634,72 @@ mod settings_tests {
     }
 
     #[test]
-    fn loading_settings_initializes_monitors_and_preserves_other_preferences() {
+    fn loading_settings_preserves_saved_choices_and_other_preferences() {
         let path = std::env::temp_dir().join(format!(
-            "clicksync-monitor-defaults-{}.json",
+            "clicksync-settings-round-trip-{}.json",
             std::process::id()
         ));
         let settings = Settings {
+            english: true,
+            dark: false,
             cpi: 1600,
+            target_cpi: 2400,
+            performance_b_cpi: 3200,
+            performance_dual: true,
+            performance_logical: true,
             monitor_metrics: vec![16, 5, 17],
+            performance_layout: performance_layout::PerformanceLayout {
+                mode: performance_layout::ChartLayoutMode::Single,
+                single: performance_layout::PlotSpec::ordinary(7),
+                ..Default::default()
+            },
+            mouse_threshold_ms: 41.25,
+            key_threshold_ms: 63.5,
             ..Default::default()
         };
         std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
         let loaded = Settings::load_from(&path);
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(loaded.monitor_metrics, [5, 0, 1]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.monitor_metrics, settings.monitor_metrics);
         assert_eq!(loaded.cpi, settings.cpi);
+        assert_eq!(loaded.target_cpi, settings.target_cpi);
+        assert_eq!(loaded.performance_b_cpi, settings.performance_b_cpi);
+        assert_eq!(loaded.performance_dual, settings.performance_dual);
+        assert_eq!(loaded.performance_logical, settings.performance_logical);
+        assert_eq!(loaded.performance_layout, settings.performance_layout);
+        assert_eq!(loaded.mouse_threshold_ms, settings.mouse_threshold_ms);
+        assert_eq!(loaded.key_threshold_ms, settings.key_threshold_ms);
         assert_eq!(loaded.dark, settings.dark);
         assert_eq!(loaded.english, settings.english);
+        let legacy: Settings = serde_json::from_str(r#"{"cpi":1200,"monitor_metrics":[16]}"#)
+            .unwrap();
+        assert!(!legacy.performance_dual);
+        assert!(!legacy.performance_logical);
+        assert_eq!(legacy.monitor_metrics, [16]);
+        let hidden_monitors = Settings {
+            monitor_metrics: Vec::new(),
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&hidden_monitors).unwrap()).unwrap();
+        assert!(
+            Settings::load_from(&path)
+                .monitor_metrics
+                .is_empty()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persisted_monitors_are_unique_supported_and_bounded() {
+        let mut settings = Settings {
+            monitor_metrics: vec![5, 16, 16, 11, usize::MAX, 17, 0],
+            ..Default::default()
+        };
+        settings.validate();
+        assert_eq!(settings.monitor_metrics, [5, 16, 17]);
+        settings.monitor_metrics.clear();
+        settings.validate();
+        assert!(settings.monitor_metrics.is_empty());
     }
 }
 

@@ -34,7 +34,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{CaptureShared, CapturedRecord};
+mod buffer;
 mod devices;
+mod input;
+mod polling;
+mod records;
 
 #[cfg(test)]
 #[path = "capture_measurements.rs"]
@@ -42,6 +46,7 @@ mod capture_measurements;
 
 const CONTROL_MESSAGE: u32 = WM_APP + 1;
 const WATERMARK_MESSAGE: u32 = WM_APP + 2;
+const COUNTS_MESSAGE: u32 = WM_APP + 3;
 const CONTROL_CAPACITY: usize = 16;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ENUMERATED_DEVICES: usize = 65_536;
@@ -50,6 +55,16 @@ const MOUSE_ABSOLUTE: u16 = 0x0001;
 const DEVICE_REMOVAL: WPARAM = 2;
 
 static SERVICE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn request_counts(shared: &CaptureShared) {
+    if !shared.polling.request() {
+        return;
+    }
+    let hwnd = shared.raw_input_window.load(Ordering::Acquire);
+    if hwnd != 0 && unsafe { PostMessageW(hwnd as HWND, COUNTS_MESSAGE, 0, 0) } == 0 {
+        shared.polling.cancel_request();
+    }
+}
 
 pub fn request_watermark(shared: &CaptureShared) {
     if !shared.watermark.request() {
@@ -64,6 +79,10 @@ pub fn request_watermark(shared: &CaptureShared) {
 
 #[derive(Debug)]
 pub enum InputCommand {
+    Polling {
+        command: crate::polling::Command,
+        ticket: u64,
+    },
     Discover,
     RescanDevices,
     Observe {
@@ -325,10 +344,13 @@ struct DiscoveredDevice {
 struct CaptureState {
     producer: rtrb::Producer<CapturedRecord>,
     shared: Arc<CaptureShared>,
+    counts: crate::polling::Counter,
     handles: HashMap<usize, usize>,
     identities: HashMap<String, usize>,
     device_states: Vec<DeviceState>,
     descriptors: Vec<DeviceDescriptor>,
+    directory_dirty: bool,
+    priority: crate::thread_priority::ThreadPriority,
     generation: u64,
     capture_sequence: u64,
     session_sequence: u64,
@@ -344,11 +366,14 @@ impl CaptureState {
         shared.active.store(false, Ordering::Release);
         Self {
             producer,
+            counts: crate::polling::Counter::new(shared.clone()),
             shared,
             handles: HashMap::new(),
             identities: HashMap::new(),
             device_states: Vec::new(),
             descriptors: Vec::new(),
+            directory_dirty: true,
+            priority: crate::thread_priority::ThreadPriority::highest(),
             generation: 0,
             capture_sequence: 0,
             session_sequence: 0,
@@ -462,8 +487,16 @@ impl CaptureState {
         {
             self.disconnected();
         }
+        if self.counts.selected().is_some_and(|key| {
+            self.device_states
+                .iter()
+                .any(|d| d.key == key && !d.can_capture())
+        }) {
+            self.fault_counts("selected input device is unavailable".into(), true);
+        }
         descriptors.sort_unstable_by_key(|device| device.key);
         self.descriptors = descriptors.clone();
+        self.directory_dirty = true;
         Ok(descriptors)
     }
 
@@ -478,6 +511,24 @@ impl CaptureState {
                 descriptor
             })
             .collect()
+    }
+
+    // Called only by Discover/publication, never by the per-report path.
+    fn directory_changed(&self) -> bool {
+        self.directory_dirty
+            || self.descriptors.iter().any(|descriptor| {
+                let device = &self.device_states[descriptor.key as usize - 1];
+                !device.present || descriptor.endpoint.activity != device.activity
+            })
+    }
+
+    fn directory_published(&mut self) {
+        self.descriptors
+            .retain(|descriptor| self.device_states[descriptor.key as usize - 1].present);
+        for descriptor in &mut self.descriptors {
+            descriptor.endpoint.activity = self.device_states[descriptor.key as usize - 1].activity;
+        }
+        self.directory_dirty = false;
     }
 
     fn start(&mut self, generation: u64, keys: &[u32], start_fresh: bool) -> io::Result<()> {
@@ -545,13 +596,41 @@ impl CaptureState {
         self.has_session = true;
         self.resumable = true;
         self.running = true;
+        self.sync_capture_priority();
         self.shared.active.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn sync_capture_priority(&mut self) {
+        let active = self.running || self.counts.active();
+        if let Some(error) = self.priority.set_active(active) {
+            self.shared
+                .priority_warning
+                .store(error.raw_os_error().unwrap_or(1) as u32, Ordering::Release);
+        }
+    }
+
+    fn control_counts(
+        &mut self,
+        command: &crate::polling::Command,
+        ticket: u64,
+        ticks: u64,
+        frequency: u64,
+    ) -> io::Result<crate::polling::Ack> {
+        let ack = self.counts.control(command, ticket, ticks, frequency)?;
+        self.sync_capture_priority();
+        Ok(ack)
+    }
+
+    fn fault_counts(&mut self, error: String, disconnected: bool) {
+        self.counts.fault(error, disconnected);
+        self.sync_capture_priority();
     }
 
     fn pause(&mut self) {
         self.running = false;
         self.shared.active.store(false, Ordering::Release);
+        self.sync_capture_priority();
     }
 
     fn stop(&mut self) {
@@ -567,6 +646,7 @@ impl CaptureState {
             ));
         }
         self.running = true;
+        self.sync_capture_priority();
         self.shared.active.store(true, Ordering::Release);
         Ok(())
     }
@@ -645,78 +725,25 @@ impl CaptureState {
         };
         device.timing_sequence = timing_sequence;
         let key = device.key;
-        let record = decode_mouse(mouse, ticks, capture_sequence, timing_sequence);
-        let (delta_x, delta_y) = record.relative_delta();
-        device.activity.observe(delta_x, delta_y);
-        let mut selected_motion = None;
-        if let Some(observation) = &self.observation {
-            if observation.expire(&self.shared) {
-                self.observation = None;
-            } else if let Some(candidate) = observation.offer(&self.shared, key, &record) {
-                let generation = observation.request.capture_generation;
-                self.observation = None;
-                if let Some(generation) = generation
-                    && self.start(generation, &[key], true).is_err()
-                {
-                    self.shared
-                        .motion
-                        .publish(candidate.request, crate::observation::MotionResult::Revoked);
-                    return;
-                }
-                if !self.shared.motion.publish(
-                    candidate.request,
-                    crate::observation::MotionResult::Selected(candidate),
-                ) {
-                    if generation.is_some() {
-                        self.pause();
-                    }
-                    return;
-                }
-                selected_motion = Some(candidate);
+        if self.counts.selected().is_some() {
+            if mouse.usFlags & MOUSE_ABSOLUTE == 0 {
+                device.activity.observe(mouse.lLastX, mouse.lLastY);
             }
-        }
-        let active = self.is_active();
-        let device = &self.device_states[index];
-        if !active || !device.selected || !device.present {
-            if let Some(candidate) = selected_motion {
-                let _ = candidate;
-                self.shared.wake.notify();
-            }
+            // Polling counts raw displacement, exactly like the original sampler.
+            self.counts.report(key, mouse.lLastX, mouse.lLastY);
             return;
         }
-        self.session_sequence += 1;
-        let captured = CapturedRecord {
-            generation: self.generation,
-            device_key: device.key,
-            session_sequence: self.session_sequence,
-            record,
-        };
-        match self.producer.push(captured) {
-            Ok(()) => {
-                self.shared.queued.fetch_add(1, Ordering::Relaxed);
-                let depth = self.producer.buffer().capacity() - self.producer.slots();
-                if depth > self.shared.high_watermark.load(Ordering::Relaxed) {
-                    self.shared.high_watermark.store(depth, Ordering::Relaxed);
-                }
-                self.shared
-                    .captured
-                    .store(self.session_sequence, Ordering::Release);
-                self.shared.wake.notify();
-            }
-            Err(_) => {
-                self.shared
-                    .captured
-                    .store(self.session_sequence, Ordering::Relaxed);
-                self.fail();
-            }
-        }
-        if let Some(candidate) = selected_motion {
-            let _ = candidate;
-            self.shared.wake.notify();
-        }
+        self.capture_record(index, mouse, ticks, capture_sequence, timing_sequence);
     }
 
     fn failed_attempt(&mut self, handle: usize) {
+        if self
+            .handles
+            .get(&handle)
+            .is_some_and(|&i| self.counts.selected() == Some(self.device_states[i].key))
+        {
+            self.fault_counts("selected Raw Input report is malformed".into(), false);
+        }
         if !self.is_active() {
             return;
         }
@@ -735,6 +762,12 @@ impl CaptureState {
     }
 
     fn fail(&mut self) {
+        if self.counts.selected().is_some() {
+            self.fault_counts(
+                "Raw Input read failed; polling counts are incomplete".into(),
+                false,
+            );
+        }
         if self.running && self.shared.active.load(Ordering::Acquire) {
             self.incomplete = true;
             self.shared.overflow.fetch_add(1, Ordering::Relaxed);
@@ -755,6 +788,9 @@ impl CaptureState {
 
     fn remove_device(&mut self, handle: usize) {
         if let Some(index) = self.handles.remove(&handle) {
+            if self.counts.selected() == Some(self.device_states[index].key) {
+                self.fault_counts("selected input device disconnected".into(), true);
+            }
             let device = &mut self.device_states[index];
             device.present = false;
             self.shared.motion.invalidate_device(device.key);
@@ -809,6 +845,8 @@ struct WindowState {
     frequency: u64,
     discovery: devices::Discovery,
     paths_by_handle: HashMap<usize, String>,
+    buffer: Option<buffer::Buffer>,
+    deferred: Option<ControlRequest>,
 }
 
 impl WindowState {
@@ -835,12 +873,17 @@ impl WindowState {
     }
 
     fn publish_devices(&mut self) -> io::Result<()> {
+        if !self.capture.directory_changed() {
+            return Ok(());
+        }
         let descriptors = self.capture.directory();
         let expires = Instant::now() + CONTROL_TIMEOUT;
         loop {
             match self.devices.try_lock() {
                 Ok(mut devices) => {
                     *devices = descriptors;
+                    drop(devices);
+                    self.capture.directory_published();
                     return Ok(());
                 }
                 Err(TryLockError::Poisoned(_)) => {
@@ -868,7 +911,12 @@ impl WindowState {
             return;
         }
         for _ in 0..CONTROL_CAPACITY {
-            let request = match self.commands.try_recv() {
+            let request = match self
+                .deferred
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| self.commands.try_recv())
+            {
                 Ok(request) => request,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -879,6 +927,8 @@ impl WindowState {
             };
             if Instant::now() >= request.expires || self.shutdown.load(Ordering::Acquire) {
                 self.capture.stop();
+                self.capture
+                    .fault_counts("Raw Input control deadline expired".into(), false);
                 let _ = request.reply.try_send(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Raw Input command expired before dispatch",
@@ -886,6 +936,27 @@ impl WindowState {
                 self.shutdown.store(true, Ordering::Release);
                 unsafe { PostQuitMessage(0) };
                 break;
+            }
+            if matches!(
+                &request.command,
+                InputCommand::Polling {
+                    command: crate::polling::Command::Start { .. }
+                        | crate::polling::Command::Resume,
+                    ..
+                }
+            ) {
+                match self.prepare_count_boundary(&request.command) {
+                    Ok(false) => {
+                        self.deferred = Some(request);
+                        self.post_control();
+                        break;
+                    }
+                    Ok(true) => {}
+                    Err(error) => {
+                        let _ = request.reply.try_send(Err(error));
+                        continue;
+                    }
+                }
             }
             let shutdown = matches!(&request.command, InputCommand::Shutdown);
             let result = self.apply_permitted_command(request.command, request.permit);
@@ -913,6 +984,9 @@ impl WindowState {
             self.capture.observation = None;
         }
         match command {
+            InputCommand::Polling { command, ticket } => {
+                return self.count_control(command, ticket);
+            }
             InputCommand::Discover => self.publish_devices()?,
             InputCommand::RescanDevices => self.refresh_devices()?,
             InputCommand::PollMotion => {
@@ -967,11 +1041,32 @@ impl WindowState {
                         "Start requires available, distinct physical mouse devices",
                     ));
                 }
+                if self.capture.counts.selected().is_some() {
+                    return Err(io::Error::other(
+                        "retire count capture before starting record capture",
+                    ));
+                }
                 self.capture.start(generation, &device_keys, start_fresh)?;
             }
             InputCommand::Pause => self.capture.pause(),
-            InputCommand::Resume => self.capture.resume()?,
-            InputCommand::Stop | InputCommand::Shutdown => self.capture.stop(),
+            InputCommand::Resume => {
+                if self.capture.counts.selected().is_some() {
+                    return Err(io::Error::other(
+                        "record resume cannot resume a count session",
+                    ));
+                }
+                self.capture.resume()?;
+            }
+            InputCommand::Stop => self.capture.stop(),
+            InputCommand::Shutdown => {
+                self.capture.control_counts(
+                    &crate::polling::Command::Stop,
+                    0,
+                    performance_ticks()?,
+                    self.frequency,
+                )?;
+                self.capture.stop();
+            }
             InputCommand::Reset { generation } => self.capture.reset(generation)?,
         }
         // Pause/Stop seal the producer on its sole owner before taking the ACK timestamp.
@@ -1011,96 +1106,6 @@ impl WindowState {
         }
         Ok(ack)
     }
-
-    fn handle_input(&mut self, raw_handle: LPARAM, ticks: u64, delivery_code: usize) {
-        if self.shutdown.load(Ordering::Acquire) {
-            self.capture.stop();
-            return;
-        }
-        // RAWINPUT is aligned for the header and mouse union, and no size-query allocation is used.
-        let mut raw = RAWINPUT::default();
-        let mut size = size_of::<RAWINPUT>() as u32;
-        let read = unsafe {
-            GetRawInputData(
-                raw_handle as *mut c_void,
-                RID_INPUT,
-                (&mut raw as *mut RAWINPUT).cast(),
-                &mut size,
-                size_of::<RAWINPUTHEADER>() as u32,
-            )
-        };
-        let header_size = size_of::<RAWINPUTHEADER>() as u32;
-        if read == u32::MAX
-            || read < header_size
-            || read > size_of::<RAWINPUT>() as u32
-            || raw.header.dwSize < header_size
-            || raw.header.dwSize > read
-        {
-            // Identity is unavailable: mark incomplete without assigning an invented sequence.
-            self.capture.fail();
-            return;
-        }
-        if raw.header.dwType == RIM_TYPEKEYBOARD {
-            if read < header_size + size_of::<RAWKEYBOARD>() as u32 {
-                self.capture
-                    .shared
-                    .input_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            let keyboard = unsafe { raw.data.keyboard };
-            if keyboard.MakeCode != 255 {
-                let mapped = if keyboard.MakeCode == 0 {
-                    unsafe {
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW(
-                            keyboard.VKey as u32,
-                            4,
-                        )
-                    }
-                } else {
-                    keyboard.MakeCode as u32
-                };
-                self.control_input(
-                    ticks,
-                    ControlInput::Keyboard {
-                        virtual_key: keyboard.VKey,
-                        scan_code: (mapped & 0xff) as u16,
-                        extended: keyboard.Flags & 0x6 != 0 || mapped & 0xff00 != 0,
-                        down: keyboard.Flags & 0x1 == 0,
-                    },
-                );
-            }
-            return;
-        }
-        if raw.header.dwType != RIM_TYPEMOUSE {
-            return;
-        }
-        let handle = raw.header.hDevice as usize;
-        let mouse_size = header_size + size_of::<RAWMOUSE>() as u32;
-        if read < mouse_size || raw.header.dwSize < mouse_size {
-            self.capture.failed_attempt(handle);
-            return;
-        }
-        let mouse = unsafe { raw.data.mouse };
-        let buttons = unsafe { mouse.Anonymous.Anonymous };
-        if self.capture.shared.delivery.enabled.load(Ordering::Relaxed) {
-            let selected = self.capture.handles.get(&handle).is_some_and(|&index| {
-                let device = &self.capture.device_states[index];
-                device.selected && device.present
-            });
-            self.capture.shared.delivery.record(delivery_code, selected);
-        }
-        self.capture.capture_mouse(handle, mouse, ticks);
-        if buttons.usButtonFlags != 0 {
-            self.control_input(
-                ticks,
-                ControlInput::Mouse {
-                    flags: buttons.usButtonFlags,
-                    data: buttons.usButtonData,
-                },
-            );
-        }
-    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -1117,6 +1122,9 @@ unsafe extern "system" fn window_proc(
         if let Some(state) = unsafe { state.as_mut() } {
             if clock_ok {
                 state.handle_input(lparam, ticks as u64, wparam & 0xff);
+                if state.capture.counts.selected().is_some() {
+                    state.drain_counts();
+                }
             } else {
                 state.capture.fail();
             }
@@ -1136,6 +1144,14 @@ unsafe extern "system" fn window_proc(
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
     if let Some(state) = unsafe { state.as_mut() } {
         match message {
+            COUNTS_MESSAGE => {
+                if state.capture.counts.selected().is_some() {
+                    state.handle_count_observation();
+                } else {
+                    state.capture.shared.polling.cancel_request();
+                }
+                return 0;
+            }
             WATERMARK_MESSAGE => {
                 if let Ok(ticks) = performance_ticks() {
                     state
@@ -1173,6 +1189,9 @@ unsafe extern "system" fn window_proc(
                 }
                 if state.refresh_devices().is_err() {
                     state.capture.disconnected();
+                    state
+                        .capture
+                        .fault_counts("Raw Input device state is unavailable".into(), true);
                 }
                 return 0;
             }
@@ -1312,6 +1331,8 @@ fn run_input_thread(
         frequency: 0,
         discovery: devices::Discovery::default(),
         paths_by_handle: HashMap::new(),
+        buffer: Some(buffer::Buffer::new()),
+        deferred: None,
     });
     let initialization = (|| {
         let mut frequency = 0;
@@ -1345,6 +1366,9 @@ fn run_input_thread(
             if result <= 0 {
                 if result < 0 || !state.shutdown.load(Ordering::Acquire) {
                     state.capture.disconnected();
+                    state
+                        .capture
+                        .fault_counts("Raw Input message loop ended unexpectedly".into(), false);
                 }
                 break;
             }
@@ -1408,6 +1432,300 @@ mod tests {
             .replace_directory(vec![device(10, "mouse-a"), device(20, "mouse-b")])
             .unwrap();
         (capture, consumer)
+    }
+
+    #[test]
+    fn record_priority_follows_start_resume_first_motion_failure_and_drop() {
+        thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let original = current();
+            let (mut state, _consumer) = capture(4);
+            assert!(state.start(0, &[1], true).is_err());
+            assert_eq!(current(), original);
+            state.start(1, &[1], true).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            state.pause();
+            assert_eq!(current(), original);
+            state.resume().unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            state.fail();
+            assert_eq!(current(), original);
+            state.start(2, &[1], true).unwrap();
+            state.disconnected();
+            assert_eq!(current(), original);
+            state.start(3, &[1], true).unwrap();
+            state.reset(4).unwrap();
+            assert_eq!(current(), original);
+            state.start(5, &[1], true).unwrap();
+            drop(state);
+            assert_eq!(current(), original);
+            let (mut state, _consumer) = capture(4);
+            arm_motion(&mut state, None, true);
+            state.capture_mouse(
+                10,
+                RAWMOUSE {
+                    lLastX: 1,
+                    ..Default::default()
+                },
+                100,
+            );
+            assert!(state.running);
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            state.stop();
+            assert_eq!(current(), original);
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn polling_window() -> (WindowState, rtrb::Consumer<CapturedRecord>) {
+        let (capture, consumer) = capture(8);
+        let (_, commands) = mpsc::sync_channel(1);
+        (
+            WindowState {
+                capture,
+                inputs: None,
+                devices: Arc::new(Mutex::new(Vec::new())),
+                commands,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                frequency: 1_000_000,
+                discovery: devices::Discovery::default(),
+                paths_by_handle: HashMap::new(),
+                buffer: Some(buffer::Buffer::new()),
+                deferred: None,
+            },
+            consumer,
+        )
+    }
+
+    fn start_polling(window: &mut WindowState, generation: u64) -> io::Result<InputAck> {
+        window.count_control(
+            crate::polling::Command::Start {
+                generation,
+                device: 1,
+                source: clicksync_core::protocol::CaptureSource::RawInput,
+            },
+            window.capture.shared.permit.ticket(),
+        )
+    }
+
+    #[test]
+    fn polling_priority_follows_controls_rejections_and_mode_switches() {
+        thread::spawn(|| {
+            use crate::polling::Command;
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let original = current();
+            let (mut window, consumer) = polling_window();
+            assert!(start_polling(&mut window, 0).is_err());
+            assert_eq!(current(), original);
+            start_polling(&mut window, 1).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            assert!(start_polling(&mut window, 2).is_err());
+            assert!(
+                window
+                    .count_control(Command::Reset { generation: 1 }, 0)
+                    .is_err()
+            );
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            // An idle record lane must not lower an active count lane's shared priority.
+            window.apply_command(InputCommand::Pause).unwrap();
+            assert!(window.capture.counts.active());
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            let old_ticket = window.capture.shared.permit.ticket();
+            window.count_control(Command::Pause, 0).unwrap();
+            window.count_control(Command::Pause, 0).unwrap();
+            assert_eq!(current(), original);
+            window.capture.shared.permit.set(false);
+            window.capture.shared.permit.set(true);
+            assert!(window.count_control(Command::Resume, old_ticket).is_err());
+            assert_eq!(current(), original);
+            window
+                .count_control(Command::Resume, window.capture.shared.permit.ticket())
+                .unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            window.count_control(Command::Stop, 0).unwrap();
+            assert_eq!(current(), original);
+            assert!(
+                window
+                    .count_control(Command::Resume, window.capture.shared.permit.ticket())
+                    .is_err()
+            );
+            assert_eq!(current(), original);
+            start_polling(&mut window, 3).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            window
+                .count_control(Command::Reset { generation: 4 }, 0)
+                .unwrap();
+            assert!(window.capture.counts.selected().is_none());
+            assert_eq!(current(), original);
+            window.capture.start(5, &[1], true).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            window.capture.stop();
+            assert_eq!(current(), original);
+            start_polling(&mut window, 6).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            window.apply_command(InputCommand::Shutdown).unwrap();
+            assert_eq!(
+                window.capture.shared.polling.status().unwrap().phase,
+                crate::polling::Phase::Stopped
+            );
+            assert_eq!(current(), original);
+            assert!(consumer.is_empty());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn polling_priority_restores_on_input_faults_and_device_loss() {
+        thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let original = current();
+            let failures: [fn(&mut WindowState); 5] = [
+                |window| window.capture.failed_attempt(10),
+                |window| window.capture.fail(),
+                |window| window.count_read_failed(&io::Error::other("buffer read failed")),
+                |window| window.capture.remove_device(10),
+                |window| {
+                    window
+                        .capture
+                        .replace_directory(vec![device(20, "mouse-b")])
+                        .unwrap();
+                },
+            ];
+            for fail in failures {
+                let (mut window, _consumer) = polling_window();
+                start_polling(&mut window, 1).unwrap();
+                assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+                fail(&mut window);
+                assert_eq!(
+                    window.capture.shared.polling.status().unwrap().phase,
+                    crate::polling::Phase::Faulted
+                );
+                assert_eq!(current(), original);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn polling_priority_restores_on_control_timeout_and_source_drop() {
+        thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let original = current();
+            let (mut window, _consumer) = polling_window();
+            start_polling(&mut window, 1).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            let (commands, receiver) = mpsc::sync_channel(1);
+            window.commands = receiver;
+            let (reply, response) = mpsc::sync_channel(1);
+            commands
+                .send(ControlRequest {
+                    command: InputCommand::Discover,
+                    permit: None,
+                    reply,
+                    expires: Instant::now() - Duration::from_secs(1),
+                })
+                .unwrap();
+            window.handle_commands();
+            assert_eq!(
+                response.recv().unwrap().unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(
+                window.capture.shared.polling.status().unwrap().phase,
+                crate::polling::Phase::Faulted
+            );
+            assert_eq!(current(), original);
+            drop(window);
+            let (mut window, _consumer) = polling_window();
+            let shared = window.capture.shared.clone();
+            start_polling(&mut window, 1).unwrap();
+            assert_eq!(current(), THREAD_PRIORITY_HIGHEST);
+            drop(window);
+            assert_eq!(current(), original);
+            assert_eq!(
+                shared.polling.status().unwrap().phase,
+                crate::polling::Phase::Faulted
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn directory_publication_skips_unchanged_state_and_retries_failed_publication() {
+        let (capture, _consumer) = capture(8);
+        let (_, commands) = mpsc::sync_channel(1);
+        let mut window = WindowState {
+            capture,
+            inputs: None,
+            devices: Arc::new(Mutex::new(Vec::new())),
+            commands,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            frequency: 10_000_000,
+            discovery: devices::Discovery::default(),
+            paths_by_handle: HashMap::new(),
+            buffer: Some(buffer::Buffer::new()),
+            deferred: None,
+        };
+        window.publish_devices().unwrap();
+        let original = window.devices.lock().unwrap().as_ptr();
+        // Holding the publication lock cannot block the unchanged fast path.
+        let shared = window.devices.clone();
+        let held = shared.lock().unwrap();
+        let allocations = allocation_counter::measure(|| {
+            for _ in 0..100 {
+                window.publish_devices().unwrap();
+            }
+        });
+        assert_eq!(allocations.count_total, 0);
+        assert_eq!(held.as_ptr(), original);
+        drop(held);
+        window.capture.capture_mouse(10, RAWMOUSE::default(), 1);
+        assert!(window.capture.directory_changed());
+        window.publish_devices().unwrap();
+        assert!(window.devices.lock().unwrap()[0].endpoint.activity.observed);
+        let mouse = RAWMOUSE {
+            lLastX: 1,
+            ..Default::default()
+        };
+        window.capture.capture_mouse(10, mouse, 2);
+        let held = shared.lock().unwrap();
+        window.shutdown.store(true, Ordering::Release);
+        assert!(window.publish_devices().is_err());
+        assert!(window.capture.directory_changed());
+        drop(held);
+        window.shutdown.store(false, Ordering::Release);
+        window.publish_devices().unwrap();
+        assert!(window.devices.lock().unwrap()[0].endpoint.activity.motion);
+        assert!(!window.capture.directory_changed());
+        window.capture.remove_device(10);
+        window.publish_devices().unwrap();
+        assert_eq!(window.devices.lock().unwrap().len(), 1);
+        assert!(!window.capture.directory_changed());
+        window
+            .capture
+            .replace_directory(vec![device(30, "mouse-c")])
+            .unwrap();
+        window.publish_devices().unwrap();
+        assert_eq!(
+            window.devices.lock().unwrap()[0].metadata.device_id,
+            "mouse-c"
+        );
     }
 
     #[test]
@@ -1723,6 +2041,8 @@ mod tests {
             frequency: 10_000_000,
             discovery: devices::Discovery::default(),
             paths_by_handle: HashMap::new(),
+            buffer: Some(buffer::Buffer::new()),
+            deferred: None,
         };
         window
             .apply_command(InputCommand::Start {
@@ -1762,6 +2082,8 @@ mod tests {
             frequency: 10_000_000,
             discovery: devices::Discovery::default(),
             paths_by_handle: HashMap::new(),
+            buffer: Some(buffer::Buffer::new()),
+            deferred: None,
         };
         let shared = window.capture.shared.clone();
         let ticket = shared.permit.ticket();
@@ -1809,6 +2131,34 @@ mod tests {
         assert_eq!(resumed.session_sequence, 2);
         assert!(consumer.pop().is_err());
         assert!(window.capture.complete());
+        window.apply_command(InputCommand::Pause).unwrap();
+        assert!(
+            window
+                .apply_command(InputCommand::Start {
+                    generation: 99,
+                    device_keys: vec![1],
+                    start_fresh: false,
+                })
+                .is_err()
+        );
+        window.apply_command(InputCommand::Stop).unwrap();
+        // Rejected record admission must not retire an unrelated count generation.
+        window
+            .count_control(
+                crate::polling::Command::Start {
+                    generation: 2,
+                    device: 1,
+                    source: clicksync_core::protocol::CaptureSource::RawInput,
+                },
+                shared.permit.ticket(),
+            )
+            .unwrap();
+        assert_eq!(shared.polling.status().unwrap().generation, 2);
+        window.capture.remove_device(10);
+        assert_eq!(
+            shared.polling.status().unwrap().phase,
+            crate::polling::Phase::Faulted
+        );
     }
 
     #[test]
@@ -2490,5 +2840,137 @@ mod tests {
             panic!("replacement device not observed");
         };
         assert_eq!(candidate.device_key, 3);
+    }
+    #[test]
+    fn polling_routes_current_then_buffered_mixed_reports_without_record_output() {
+        let (capture, consumer) = capture(8);
+        let (_, commands) = mpsc::sync_channel(1);
+        let (inputs, mut received_inputs) = rtrb::RingBuffer::new(8);
+        let mut window = WindowState {
+            capture,
+            inputs: Some(inputs),
+            devices: Arc::new(Mutex::new(Vec::new())),
+            commands,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            frequency: 1_000_000,
+            discovery: devices::Discovery::default(),
+            paths_by_handle: HashMap::new(),
+            buffer: Some(buffer::Buffer::new()),
+            deferred: None,
+        };
+        let ticket = window.capture.shared.permit.ticket();
+        window
+            .capture
+            .control_counts(
+                &crate::polling::Command::Start {
+                    generation: 1,
+                    device: 1,
+                    source: clicksync_core::protocol::CaptureSource::RawInput,
+                },
+                ticket,
+                0,
+                1_000_000,
+            )
+            .unwrap();
+        let header = |device, kind| RAWINPUTHEADER {
+            hDevice: device as _,
+            dwType: kind,
+            dwSize: size_of::<RAWINPUT>() as u32,
+            wParam: 0,
+        };
+        let mouse = RAWMOUSE {
+            lLastX: 1,
+            ..Default::default()
+        };
+        // The already-removed current message goes first, exactly once.
+        window.route_raw(
+            header(10usize, RIM_TYPEMOUSE),
+            buffer::Packet::Mouse(mouse),
+            100,
+            0,
+        );
+        let mut batch = [RAWINPUT::default(); 4];
+        batch[0].header = header(20usize, RIM_TYPEMOUSE);
+        batch[0].data.mouse = mouse;
+        batch[1].header = header(10usize, RIM_TYPEMOUSE);
+        batch[2].header = header(10usize, RIM_TYPEMOUSE);
+        batch[2].data.mouse = RAWMOUSE {
+            lLastX: 1,
+            Anonymous: RAWMOUSE_0 {
+                Anonymous: RAWMOUSE_0_0 {
+                    usButtonFlags: 4,
+                    usButtonData: 0,
+                },
+            },
+            ..Default::default()
+        };
+        batch[3].header = header(30usize, RIM_TYPEKEYBOARD);
+        batch[3].data.keyboard = RAWKEYBOARD {
+            VKey: 27,
+            MakeCode: 1,
+            ..Default::default()
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(batch.as_ptr().cast::<u8>(), std::mem::size_of_val(&batch))
+        };
+        for _ in 0..2 {
+            buffer::visit(bytes, batch.len(), |h, p| window.route_raw(h, p, 110, 0)).unwrap();
+        }
+        window.capture.counts.observe(120, 1_000_000);
+        let count = window.capture.shared.polling.latest().unwrap().count;
+        assert_eq!((count.total, count.motion), (5, 3));
+        assert!(consumer.is_empty());
+        assert_eq!(window.capture.shared.queued.load(Ordering::Acquire), 0);
+        for _ in 0..2 {
+            assert!(matches!(
+                received_inputs.pop().unwrap().input,
+                ControlInput::Mouse { flags: 4, .. }
+            ));
+            assert!(matches!(
+                received_inputs.pop().unwrap().input,
+                ControlInput::Keyboard {
+                    virtual_key: 27,
+                    down: true,
+                    ..
+                }
+            ));
+        }
+        window.capture.remove_device(10);
+        assert_eq!(
+            window.capture.shared.polling.status().unwrap().phase,
+            crate::polling::Phase::Faulted
+        );
+    }
+    #[test]
+    fn polling_raw_count_route_has_no_report_allocations() {
+        let (mut source, consumer) = capture(8);
+        source
+            .control_counts(
+                &crate::polling::Command::Start {
+                    generation: 1,
+                    device: 1,
+                    source: clicksync_core::protocol::CaptureSource::RawInput,
+                },
+                source.shared.permit.ticket(),
+                0,
+                1_000_000,
+            )
+            .unwrap();
+        let allocations = allocation_counter::measure(|| {
+            for t in 0..100_000 {
+                source.capture_mouse(
+                    10,
+                    RAWMOUSE {
+                        lLastX: 1,
+                        ..Default::default()
+                    },
+                    t,
+                );
+            }
+        });
+        assert_eq!((allocations.count_total, allocations.bytes_total), (0, 0));
+        assert!(consumer.is_empty());
+        source.counts.observe(100_000, 1_000_000);
+        assert_eq!(source.shared.polling.latest().unwrap().count.total, 100_000);
     }
 }

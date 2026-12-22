@@ -4,6 +4,8 @@ use crate::{
     input::{HistogramLayout, HistogramPolicy, HistogramScale, HistogramSpec, Metric},
 };
 
+pub(crate) mod adaptive;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HistogramBin {
     pub minimum: f64,
@@ -19,6 +21,16 @@ pub struct Histogram {
     pub counts: Vec<usize>,
     pub valid_samples: usize,
     pub scale: HistogramScale,
+    pub extent: Option<[f64; 2]>,
+    extrema_counts: [usize; 2],
+    legacy_full_range: bool,
+}
+
+#[derive(Default)]
+pub struct HistogramData {
+    pub bins: Vec<HistogramBin>,
+    pub layout: Option<HistogramLayout>,
+    pub extent: Option<[f64; 2]>,
 }
 
 impl Histogram {
@@ -27,6 +39,21 @@ impl Histogram {
         layout: HistogramLayout,
         scale: HistogramScale,
     ) -> Result<Self, crate::ChartError> {
+        Self::from_spec(
+            values,
+            layout,
+            HistogramSpec {
+                policy: HistogramPolicy::Fixed(layout),
+                scale,
+            },
+        )
+    }
+
+    pub(crate) fn from_spec(
+        values: impl Iterator<Item = f64>,
+        layout: HistogramLayout,
+        spec: HistogramSpec,
+    ) -> Result<Self, crate::ChartError> {
         if !layout.is_valid() {
             return Err(crate::ChartError::InvalidParameters);
         }
@@ -34,13 +61,14 @@ impl Histogram {
             layout: Some(layout),
             layout_version: 1,
             counts: vec![0; layout.bins],
-            valid_samples: 0,
-            scale,
+            legacy_full_range: matches!(spec.policy, HistogramPolicy::Automatic),
+            ..Self::new(spec.scale)
         };
         for value in values.filter(|v| v.is_finite()) {
-            let index = layout.index(value);
+            let index = histogram.index(layout, value);
             histogram.counts[index] += 1;
             histogram.valid_samples += 1;
+            histogram.observe(value);
         }
         Ok(histogram)
     }
@@ -51,7 +79,40 @@ impl Histogram {
             counts: Vec::new(),
             valid_samples: 0,
             scale,
+            extent: None,
+            extrema_counts: [0; 2],
+            legacy_full_range: false,
         }
+    }
+
+    fn index(&self, layout: HistogramLayout, value: f64) -> usize {
+        if self.legacy_full_range {
+            layout.arithmetic_index(value)
+        } else {
+            layout.index(value)
+        }
+    }
+
+    pub fn data(&self) -> HistogramData {
+        HistogramData {
+            bins: self.bins(),
+            layout: self.layout,
+            extent: self.extent,
+        }
+    }
+
+    fn observe(&mut self, value: f64) {
+        let bounds = self.extent.get_or_insert([value, value]);
+        if value < bounds[0] {
+            bounds[0] = value;
+            self.extrema_counts[0] = 0;
+        }
+        if value > bounds[1] {
+            bounds[1] = value;
+            self.extrema_counts[1] = 0;
+        }
+        self.extrema_counts[0] += usize::from(value == bounds[0]);
+        self.extrema_counts[1] += usize::from(value == bounds[1]);
     }
 
     pub fn bins(&self) -> Vec<HistogramBin> {
@@ -61,22 +122,15 @@ impl Histogram {
         self.counts
             .iter()
             .enumerate()
-            .map(|(i, &count)| {
-                let minimum = layout.minimum + i as f64 * layout.width;
-                HistogramBin {
-                    minimum,
-                    maximum: if i + 1 == layout.bins {
-                        layout.maximum
-                    } else {
-                        minimum + layout.width
-                    },
-                    value: if self.scale == HistogramScale::Percent {
-                        count as f64 * 100.0 / self.valid_samples as f64
-                    } else {
-                        count as f64
-                    },
-                    count,
-                }
+            .map(|(i, &count)| HistogramBin {
+                minimum: layout.edge(i),
+                maximum: layout.edge(i + 1),
+                value: if self.scale == HistogramScale::Percent {
+                    count as f64 * 100.0 / self.valid_samples as f64
+                } else {
+                    count as f64
+                },
+                count,
             })
             .collect()
     }
@@ -101,13 +155,27 @@ impl Histogram {
                 work.automatic_samples_sorted += values.len();
                 resolve_layout(&values, matches!(metric, Metric::Count(_)))
             }
+            HistogramPolicy::Adaptive => {
+                work.automatic_samples_sorted += output.len();
+                adaptive::layout(
+                    metric,
+                    [output
+                        .iter()
+                        .map(|s| metric.histogram_value(s.point.y.value()))],
+                )
+            }
         };
-        let changed = layout != self.layout;
+        let legacy = matches!(spec.policy, HistogramPolicy::Automatic);
+        let changed =
+            layout != self.layout || (layout.is_some() && legacy != self.legacy_full_range);
+        self.legacy_full_range = legacy;
         if changed {
             self.layout_version += 1;
             self.layout = layout;
             self.counts = layout.map_or_else(Vec::new, |l| vec![0; l.bins]);
             self.valid_samples = 0;
+            self.extent = None;
+            self.extrema_counts = [0; 2];
             for value in output
                 .iter()
                 .map(|s| metric.histogram_value(s.point.y.value()))
@@ -116,24 +184,44 @@ impl Histogram {
             }
         } else if let Some(layout) = self.layout {
             for &value in removed.iter().filter(|v| v.is_finite()) {
-                self.counts[layout.index(value)] -= 1;
+                let index = self.index(layout, value);
+                self.counts[index] -= 1;
                 self.valid_samples -= 1;
+                if let Some(bounds) = self.extent {
+                    self.extrema_counts[0] -= usize::from(value == bounds[0]);
+                    self.extrema_counts[1] -= usize::from(value == bounds[1]);
+                }
                 work.histogram_rebins += 1;
             }
             for &value in added {
                 self.add(value, work);
             }
+            // Revisions can remove the last occurrence of an extremum. Ordinary
+            // appends and repeated boundary values keep the incremental fast path.
+            if self.extrema_counts.contains(&0) {
+                self.extent = None;
+                self.extrema_counts = [0; 2];
+                for value in output
+                    .iter()
+                    .map(|s| metric.histogram_value(s.point.y.value()))
+                    .filter(|v| v.is_finite())
+                {
+                    self.observe(value);
+                }
+            }
         }
-        changed && matches!(spec.policy, HistogramPolicy::Automatic)
+        changed && !matches!(spec.policy, HistogramPolicy::Fixed(_))
     }
 
     fn add(&mut self, value: f64, work: &mut Work) {
         if let Some(layout) = self.layout
             && value.is_finite()
         {
-            self.counts[layout.index(value)] += 1;
+            let index = self.index(layout, value);
+            self.counts[index] += 1;
             self.valid_samples += 1;
             work.histogram_rebins += 1;
+            self.observe(value);
         }
     }
 }
@@ -144,10 +232,11 @@ pub fn resolve_layout(samples: &[f64], integer_counts: bool) -> Option<Histogram
     if sorted.is_empty() {
         return None;
     }
-    sorted.sort_by(f64::total_cmp);
+    let minimum = *sorted.iter().min_by(|a, b| a.total_cmp(b)).unwrap();
+    let maximum = *sorted.iter().max_by(|a, b| a.total_cmp(b)).unwrap();
     if integer_counts {
-        let minimum = sorted[0].round() as i32;
-        let maximum = sorted[sorted.len() - 1].round() as i32;
+        let minimum = minimum.round() as i32;
+        let maximum = maximum.round() as i32;
         if minimum == i32::MAX || maximum == i32::MIN {
             return None;
         }
@@ -169,14 +258,14 @@ pub fn resolve_layout(samples: &[f64], integer_counts: bool) -> Option<Histogram
             bins,
         });
     }
-    let mut minimum = sorted[0];
-    let mut maximum = sorted[sorted.len() - 1];
+    let mut minimum = minimum;
+    let mut maximum = maximum;
     if minimum == maximum {
         let padding = 1.0_f64.max(minimum.abs() * 0.1);
         minimum -= padding;
         maximum += padding;
     }
-    let iqr = (percentile(&sorted, 0.75) - percentile(&sorted, 0.25)).max(0.0);
+    let iqr = (percentile(&mut sorted, 0.75) - percentile(&mut sorted, 0.25)).max(0.0);
     let range = maximum - minimum;
     let width = if iqr > 0.0 && sorted.len() > 1 {
         2.0 * iqr / (sorted.len() as f64).powf(1.0 / 3.0)
@@ -198,13 +287,16 @@ pub fn resolve_layout(samples: &[f64], integer_counts: bool) -> Option<Histogram
     .filter(|l| l.is_valid())
 }
 
-fn percentile(sorted: &[f64], fraction: f64) -> f64 {
+fn percentile(sorted: &mut [f64], fraction: f64) -> f64 {
     let position = fraction.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
     let lower = position.floor() as usize;
     let upper = position.ceil() as usize;
+    let (_, value, tail) = sorted.select_nth_unstable_by(lower, f64::total_cmp);
+    let low = *value;
     if lower == upper {
-        sorted[lower]
+        low
     } else {
-        sorted[lower] + (sorted[upper] - sorted[lower]) * (position - lower as f64)
+        let high = *tail.iter().min_by(|a, b| a.total_cmp(b)).unwrap();
+        low + (high - low) * (position - lower as f64)
     }
 }

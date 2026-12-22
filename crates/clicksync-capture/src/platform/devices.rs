@@ -6,7 +6,9 @@ use clicksync_core::devices::{DevicePath, EndpointDescriptor, EndpointRole};
 use std::mem::size_of_val;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID};
-use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_NOT_FOUND,
+};
 
 const MAX_PROPERTY_BYTES: usize = MAX_CAPTURE_DEVICE_FIELD_BYTES;
 
@@ -22,41 +24,46 @@ struct Facts {
 #[derive(Default)]
 pub(super) struct Discovery {
     facts: HashMap<String, Facts>,
-    keyboard_functions: HashMap<String, KeyboardFacts>,
+    keyboard_facts: HashMap<String, KeyboardFacts>,
 }
 
 struct KeyboardFacts {
     handle: usize,
-    typing_matrix: Option<bool>,
     container: Option<Option<String>>,
 }
 
 impl Discovery {
     pub fn enumerate(&mut self) -> io::Result<Vec<DiscoveredDevice>> {
-        // Validate the complete raw directory before touching the metadata cache.
-        let endpoints = raw_endpoints()?;
+        // Finish scanning before touching the metadata caches.
+        let raw = raw_endpoints(raw_devices, read_path, read_button_count)?;
+        Ok(self.describe(raw))
+    }
+
+    fn describe(&mut self, raw: RawDirectory) -> Vec<DiscoveredDevice> {
+        let RawDirectory {
+            endpoints,
+            keyboards_complete,
+        } = raw;
         let present: HashMap<_, _> = endpoints
             .iter()
             .map(|raw| (raw.identity.as_str(), raw.handle as usize))
             .collect();
         self.facts
             .retain(|path, facts| present.get(path.as_str()) == Some(&facts.handle));
-        self.keyboard_functions
+        self.keyboard_facts
             .retain(|path, facts| present.get(path.as_str()) == Some(&facts.handle));
-        let mut typing_interfaces = HashSet::new();
         let mut keyboard_interfaces = HashSet::new();
         let mut keyboard_groups = HashSet::new();
-        let mut keyboard_topology_complete = true;
+        let mut keyboard_topology_complete = keyboards_complete;
         // Share one SetupAPI set across mouse and keyboard topology lookups.
         let mut setup = None;
         for raw in endpoints.iter().filter(|raw| raw.kind == RIM_TYPEKEYBOARD) {
             let parsed = DevicePath::parse(&raw.path);
             let facts = self
-                .keyboard_functions
+                .keyboard_facts
                 .entry(raw.identity.clone())
                 .or_insert_with(|| KeyboardFacts {
                     handle: raw.handle as usize,
-                    typing_matrix: None,
                     container: None,
                 });
             let container = cached_query(&mut facts.container, || {
@@ -69,16 +76,10 @@ impl Discovery {
             .as_ref()
             .and_then(|container| container.as_deref());
             keyboard_topology_complete &= container.is_some();
-            keyboard_interfaces.insert(parsed.interface_key.clone());
+            keyboard_interfaces.insert(parsed.interface_key);
             keyboard_groups.insert(parsed.physical_device_key);
             if let Some(container) = container {
                 keyboard_groups.insert(container.to_owned());
-            }
-            if *cached_query(&mut facts.typing_matrix, || {
-                hid::typing_keyboard(&raw.identity)
-            }) == Some(true)
-            {
-                typing_interfaces.insert(parsed.interface_key);
             }
         }
         let mut devices = Vec::with_capacity(endpoints.len().min(MAX_DEVICE_COUNT));
@@ -120,12 +121,7 @@ impl Discovery {
                 &keyboard_groups,
                 keyboard_topology_complete,
             );
-            let role = endpoint_role(
-                &parsed,
-                &typing_interfaces,
-                relative_motion,
-                keyboard_related,
-            );
+            let role = endpoint_role(relative_motion, keyboard_related);
             devices.push(DiscoveredDevice {
                 handle: raw.handle as usize,
                 metadata: SessionMetadata {
@@ -147,7 +143,7 @@ impl Discovery {
                 },
             });
         }
-        Ok(devices)
+        devices
     }
 
     pub fn remove(&mut self, path: &str) {
@@ -157,7 +153,7 @@ impl Discovery {
 
     pub fn remove_handle(&mut self, handle: usize) {
         self.facts.retain(|_, facts| facts.handle != handle);
-        self.keyboard_functions
+        self.keyboard_facts
             .retain(|_, facts| facts.handle != handle);
     }
 }
@@ -186,20 +182,12 @@ fn related_keyboard(
     }
 }
 
-fn endpoint_role(
-    path: &DevicePath,
-    typing_interfaces: &HashSet<String>,
-    relative_motion: Option<bool>,
-    keyboard_related: Option<bool>,
-) -> EndpointRole {
-    if typing_interfaces.contains(&path.interface_key) {
-        EndpointRole::KeyboardAuxiliary
-    } else {
-        match (relative_motion, keyboard_related) {
-            (Some(false), _) => EndpointRole::NonMotion,
-            (Some(true), Some(false)) => EndpointRole::Unclassified,
-            _ => EndpointRole::MotionPending,
-        }
+fn endpoint_role(relative_motion: Option<bool>, keyboard_related: Option<bool>) -> EndpointRole {
+    match (relative_motion, keyboard_related) {
+        (Some(false), _) => EndpointRole::NonMotion,
+        (Some(true), Some(false)) => EndpointRole::Unclassified,
+        // A keyboard on the same interface does not rule out a physical mouse sensor.
+        _ => EndpointRole::MotionPending,
     }
 }
 
@@ -211,34 +199,69 @@ struct RawEndpoint {
     button_count: i32,
 }
 
-fn raw_endpoints() -> io::Result<Vec<RawEndpoint>> {
-    let list = raw_devices()?;
-    if [RIM_TYPEMOUSE, RIM_TYPEKEYBOARD]
-        .iter()
-        .any(|kind| list.iter().filter(|raw| raw.dwType == *kind).count() > MAX_DEVICE_COUNT)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "too many Raw Input devices of one input type",
-        ));
-    }
-    list.into_iter()
-        .filter(|raw| matches!(raw.dwType, RIM_TYPEMOUSE | RIM_TYPEKEYBOARD))
-        .map(|raw| {
-            let path = read_path(raw.hDevice)?;
-            Ok(RawEndpoint {
-                handle: raw.hDevice,
-                kind: raw.dwType,
-                identity: clicksync_core::devices::path_normalize(&path),
-                button_count: if raw.dwType == RIM_TYPEMOUSE {
-                    read_button_count(raw.hDevice)?
+struct RawDirectory {
+    endpoints: Vec<RawEndpoint>,
+    keyboards_complete: bool,
+}
+
+fn raw_endpoints(
+    mut list_devices: impl FnMut() -> io::Result<Vec<RAWINPUTDEVICELIST>>,
+    mut query_path: impl FnMut(HANDLE) -> io::Result<String>,
+    mut query_buttons: impl FnMut(HANDLE) -> io::Result<i32>,
+) -> io::Result<RawDirectory> {
+    let mut retried = false;
+    'rescan: loop {
+        let list = list_devices()?;
+        if [RIM_TYPEMOUSE, RIM_TYPEKEYBOARD]
+            .iter()
+            .any(|kind| list.iter().filter(|raw| raw.dwType == *kind).count() > MAX_DEVICE_COUNT)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "too many Raw Input devices of one input type",
+            ));
+        }
+
+        let mut directory = RawDirectory {
+            endpoints: Vec::new(),
+            keyboards_complete: true,
+        };
+        for raw in list
+            .into_iter()
+            .filter(|raw| matches!(raw.dwType, RIM_TYPEMOUSE | RIM_TYPEKEYBOARD))
+        {
+            let mouse = raw.dwType == RIM_TYPEMOUSE;
+            let endpoint = query_path(raw.hDevice).and_then(|path| {
+                let button_count = if mouse {
+                    query_buttons(raw.hDevice)?
                 } else {
                     0
-                },
-                path,
-            })
-        })
-        .collect()
+                };
+                Ok(RawEndpoint {
+                    handle: raw.hDevice,
+                    kind: raw.dwType,
+                    identity: clicksync_core::devices::path_normalize(&path),
+                    button_count,
+                    path,
+                })
+            });
+            match endpoint {
+                Ok(endpoint) => directory.endpoints.push(endpoint),
+                Err(error) if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) => {
+                    if !retried {
+                        // Discard the first snapshot and use only handles from the fresh list.
+                        retried = true;
+                        continue 'rescan;
+                    }
+                    if !mouse {
+                        directory.keyboards_complete = false;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(directory);
+    }
 }
 
 fn raw_devices() -> io::Result<Vec<RAWINPUTDEVICELIST>> {
@@ -273,7 +296,7 @@ fn raw_devices() -> io::Result<Vec<RAWINPUTDEVICELIST>> {
         };
         if found == u32::MAX {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(122) {
+            if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) {
                 continue;
             }
             return Err(error);
@@ -589,9 +612,8 @@ mod tests {
             let parsed = DevicePath::parse(&path);
             let related = related_keyboard(&parsed, Some(physical), &interfaces, &groups, true);
             assert_eq!(related, Some(mixed));
-            // Array-format or unreadable keyboard descriptors provide no typing matrix.
             assert_eq!(
-                endpoint_role(&parsed, &HashSet::new(), Some(true), related),
+                endpoint_role(Some(true), related),
                 if mixed {
                     EndpointRole::MotionPending
                 } else {
@@ -623,7 +645,7 @@ mod tests {
             );
             assert_eq!(related, expected);
             assert_eq!(
-                endpoint_role(&mouse, &HashSet::new(), Some(true), related),
+                endpoint_role(Some(true), related),
                 if expected == Some(false) {
                     EndpointRole::Unclassified
                 } else {
@@ -645,50 +667,28 @@ mod tests {
     }
 
     #[test]
-    fn typing_keyboard_role_matches_its_hid_interface_and_instance_only() {
-        let keyboard = DevicePath::parse(
-            r"\\?\HID#VID_1CA6&PID_3D11&MI_01&COL01#8&39e8748b&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
-        );
-        let typing_interfaces = HashSet::from([keyboard.interface_key]);
-        let mouse_path = r"\\?\HID#VID_1CA6&PID_3D11&MI_01&COL04#8&39e8748b&0&0003#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+    fn shared_keyboard_interface_requires_endpoint_motion_unless_axes_are_known_absent() {
+        let keyboard = DevicePath::parse(r"\\?\HID#VID_391D&PID_1A21&MI_00&COL01#8&example&0&0000");
+        let mouse = DevicePath::parse(r"\\?\HID#VID_391D&PID_1A21&MI_00&COL04#8&example&0&0003");
+        let interfaces = HashSet::from([keyboard.interface_key]);
+        let related = related_keyboard(&mouse, None, &interfaces, &HashSet::new(), false);
+        assert_eq!(related, Some(true));
         assert_eq!(
-            endpoint_role(
-                &DevicePath::parse(mouse_path),
-                &typing_interfaces,
-                Some(true),
-                Some(true)
-            ),
-            EndpointRole::KeyboardAuxiliary
+            endpoint_role(Some(true), related),
+            EndpointRole::MotionPending
         );
-        // A separate macro interface or another physical instance is not the keyboard's mouse.
-        for path in [
-            mouse_path.replace("MI_01", "MI_00"),
-            mouse_path.replace("39e8748b", "another-instance"),
-            mouse_path.replace("VID_1CA6", "VID_3057"),
-        ] {
-            assert_eq!(
-                endpoint_role(
-                    &DevicePath::parse(&path),
-                    &typing_interfaces,
-                    Some(true),
-                    Some(false)
-                ),
-                EndpointRole::Unclassified
-            );
-        }
+        assert_eq!(endpoint_role(None, related), EndpointRole::MotionPending);
+        assert_eq!(endpoint_role(Some(false), related), EndpointRole::NonMotion);
     }
 
     #[test]
     fn mouse_class_endpoint_without_relative_motion_is_non_motion() {
-        let path = DevicePath::parse(
-            r"\\?\HID#VID_ABCD&PID_1234&MI_01&COL03#8&instance&0&0001#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
-        );
         assert_eq!(
-            endpoint_role(&path, &HashSet::new(), Some(false), Some(false)),
+            endpoint_role(Some(false), Some(false)),
             EndpointRole::NonMotion
         );
         assert_eq!(
-            endpoint_role(&path, &HashSet::new(), Some(true), Some(false)),
+            endpoint_role(Some(true), Some(false)),
             EndpointRole::Unclassified
         );
         for (relative_motion, keyboard_related) in [
@@ -698,7 +698,7 @@ mod tests {
             (Some(true), None),
         ] {
             assert_eq!(
-                endpoint_role(&path, &HashSet::new(), relative_motion, keyboard_related),
+                endpoint_role(relative_motion, keyboard_related),
                 EndpointRole::MotionPending
             );
         }
@@ -745,11 +745,10 @@ mod tests {
     fn keyboard_removal_invalidates_only_its_cached_descriptor_facts() {
         let mut discovery = Discovery::default();
         for (path, handle) in [("keyboard-a", 10), ("keyboard-b", 20)] {
-            discovery.keyboard_functions.insert(
+            discovery.keyboard_facts.insert(
                 path.into(),
                 KeyboardFacts {
                     handle,
-                    typing_matrix: Some(true),
                     container: Some(Some(path.into())),
                 },
             );
@@ -764,8 +763,8 @@ mod tests {
             );
         }
         discovery.remove_handle(10);
-        assert!(!discovery.keyboard_functions.contains_key("keyboard-a"));
-        assert!(discovery.keyboard_functions.contains_key("keyboard-b"));
+        assert!(!discovery.keyboard_facts.contains_key("keyboard-a"));
+        assert!(discovery.keyboard_facts.contains_key("keyboard-b"));
         assert!(!discovery.facts.contains_key("keyboard-a"));
         assert!(discovery.facts.contains_key("keyboard-b"));
     }

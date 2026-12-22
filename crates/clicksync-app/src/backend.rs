@@ -4,6 +4,7 @@ mod local;
 #[path = "backend/local_tests.rs"]
 mod local_tests;
 mod motion;
+pub mod polling;
 use motion::drive_motion;
 
 #[cfg(feature = "ui-restoration-probe")]
@@ -90,12 +91,14 @@ pub struct SessionPrefix {
 
 /// Read-only access to the owner's latest immutable commit. A consumer never
 /// drains capture queues or writes the session through this handle.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct PrefixReader {
     prefix: Arc<Mutex<Option<Arc<SessionPrefix>>>>,
     capture: Option<Arc<clicksync_capture::CaptureShared>>,
 }
 
+#[cfg(test)]
 impl PrefixReader {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.prefix, &other.prefix)
@@ -128,6 +131,16 @@ struct SnapshotPublication {
 }
 
 enum DriverRequest {
+    Ui {
+        command: polling::UiCommand,
+        permit: u64,
+        reply: mpsc::SyncSender<Result<polling::ControlAck, String>>,
+    },
+    Polling {
+        command: clicksync_capture::polling::Command,
+        permit: u64,
+        reply: mpsc::SyncSender<Result<clicksync_capture::polling::Ack, String>>,
+    },
     FaultStop {
         generation: u64,
     },
@@ -144,7 +157,7 @@ enum DriverRequest {
     Command {
         command: ControlCommand,
         permit: u64,
-        reply: Option<mpsc::SyncSender<Result<CaptureAck, String>>>,
+        reply: Option<polling::Reply>,
     },
 }
 
@@ -425,7 +438,7 @@ impl Backend {
             .try_send(DriverRequest::Command {
                 permit: self.capture_ticket(),
                 command,
-                reply: Some(sender),
+                reply: Some(polling::Reply::Record(sender)),
             })
             .map_err(|error| format!("control queue unavailable: {error}"))?;
         Ok(receiver)
@@ -442,7 +455,7 @@ impl Backend {
             .try_send(DriverRequest::Command {
                 permit: self.capture_ticket(),
                 command,
-                reply: Some(sender),
+                reply: Some(polling::Reply::Record(sender)),
             })
             .map_err(|error| error.to_string())?;
         let ack = receiver
@@ -502,11 +515,9 @@ impl Backend {
             .clone()
     }
 
-    pub(crate) fn prefix_reader(&self) -> PrefixReader {
-        PrefixReader {
-            prefix: self.latest_prefix.clone(),
-            capture: self.local_shared.clone(),
-        }
+    /// Allocation-free lifecycle read for capture-priority chart admission.
+    pub(crate) fn capture_phase(&self) -> CapturePhase {
+        self.state.lock().expect("backend state").phase
     }
 
     pub fn set_ingestion_delay(&self, delay: Duration) {
@@ -693,13 +704,58 @@ fn drive_controls(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let request = match request {
+            DriverRequest::Ui {
+                command,
+                permit,
+                reply,
+            } => {
+                let command = match command {
+                    polling::UiCommand::StartPolling {
+                        generation,
+                        device,
+                        source,
+                    } => {
+                        let result = polling::drive(
+                            &mut transport,
+                            clicksync_capture::polling::Command::Start {
+                                generation,
+                                device,
+                                source,
+                            },
+                            permit,
+                            &ingestion,
+                            &state,
+                        );
+                        let _ = reply.send(result.map(polling::ControlAck::Counts));
+                        continue;
+                    }
+                    polling::UiCommand::Capture(command) => command,
+                };
+                let count_active = matches!(&transport, ControlTransport::Local(r) if r.shared().polling.status().is_some());
+                if count_active && let Some(count_command) = polling::count_command(&command) {
+                    let result =
+                        polling::drive(&mut transport, count_command, permit, &ingestion, &state);
+                    let _ = reply.send(result.map(polling::ControlAck::Counts));
+                    continue;
+                }
+                DriverRequest::Command {
+                    command,
+                    permit,
+                    reply: Some(polling::Reply::Ui(reply)),
+                }
+            }
+            other => other,
+        };
+        let request = match request {
             DriverRequest::FaultStop { generation } => {
                 // Only this serial driver changes the source generation. Motion reserves
                 // its generation while arming, before any first report can select it.
                 let ControlTransport::Local(runtime) = &transport else {
                     continue;
                 };
-                if runtime.shared().generation.load(Ordering::Acquire) != generation {
+                if runtime.shared().polling.status().is_some()
+                    || runtime.shared().generation.load(Ordering::Acquire) != generation
+                {
                     continue;
                 }
                 DriverRequest::Command {
@@ -711,6 +767,15 @@ fn drive_controls(
             other => other,
         };
         match request {
+            DriverRequest::Polling {
+                command,
+                permit,
+                reply,
+            } => {
+                let result = polling::drive(&mut transport, command, permit, &ingestion, &state);
+                let _ = reply.send(result);
+                continue;
+            }
             DriverRequest::Motion {
                 request,
                 permit,
@@ -734,7 +799,7 @@ fn drive_controls(
                 continue;
             }
             DriverRequest::Command { .. } => {}
-            DriverRequest::FaultStop { .. } => unreachable!(),
+            DriverRequest::FaultStop { .. } | DriverRequest::Ui { .. } => unreachable!(),
         }
         let DriverRequest::Command {
             command,
@@ -744,6 +809,12 @@ fn drive_controls(
         else {
             unreachable!()
         };
+        if let Err(error) = polling::before_record(&mut transport, &command, permit) {
+            if let Some(reply) = reply {
+                reply.send(Err(error));
+            }
+            continue;
+        }
         state
             .lock()
             .expect("application status lock")
@@ -788,6 +859,14 @@ fn drive_controls(
                 let _ = ingestion.send(IngestMessage::Rejected(
                     ack.error.clone().expect("capture rejection message"),
                 ));
+            }
+            Ok(ack) if ack.command == CommandTag::Discover => {
+                // The UI can admit a device selection as soon as it receives this reply.
+                state
+                    .lock()
+                    .expect("application status lock")
+                    .devices
+                    .clone_from(&ack.devices);
             }
             Ok(ack) if ack.command == CommandTag::Reset => {
                 let _ = ingestion.send(IngestMessage::Reset(ack.clone()));
@@ -1101,7 +1180,7 @@ fn ingest_loop(
         limit_pause_requested: false,
     };
     let mut last_published = Instant::now();
-    let mut last_prefix = Instant::now();
+    let mut next_prefix = None;
     while !cancelled.load(Ordering::Acquire) {
         let can_pause_limit = {
             let status = state.lock().expect("application status lock");
@@ -1137,7 +1216,7 @@ fn ingest_loop(
                     last_published = Instant::now();
                 }
                 if let Err(error) =
-                    owner.publish_latest_prefix(&state, &latest_prefix, &mut last_prefix)
+                    owner.publish_latest_prefix(&state, &latest_prefix, &mut next_prefix)
                 {
                     owner.fault(&state, error);
                 }
@@ -1186,7 +1265,7 @@ fn ingest_loop(
             owner.deferred = deferred;
         }
         owner.publish_summary(&state);
-        if let Err(error) = owner.publish_latest_prefix(&state, &latest_prefix, &mut last_prefix) {
+        if let Err(error) = owner.publish_latest_prefix(&state, &latest_prefix, &mut next_prefix) {
             owner.fault(&state, error);
         }
         last_published = Instant::now();
@@ -1267,9 +1346,20 @@ impl SessionOwner {
         &mut self,
         state: &Arc<Mutex<AppStatus>>,
         latest: &Arc<Mutex<Option<Arc<SessionPrefix>>>>,
-        last: &mut Instant,
+        next: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        self.publish_latest_prefix_with_clock(state, latest, next, Instant::now)
+    }
+
+    fn publish_latest_prefix_with_clock(
+        &mut self,
+        state: &Arc<Mutex<AppStatus>>,
+        latest: &Arc<Mutex<Option<Arc<SessionPrefix>>>>,
+        next: &mut Option<Instant>,
+        mut clock: impl FnMut() -> Instant,
     ) -> Result<(), String> {
         if self.sessions.is_empty() || self.prepared {
+            *next = None;
             latest.lock().expect("prefix publication lock").take();
             return Ok(());
         }
@@ -1283,11 +1373,18 @@ impl SessionOwner {
         let newer = previous
             .as_ref()
             .is_none_or(|p| p.received_sequence != self.received_sequence);
+        let now = clock();
         // Publish genuine fixed prefixes at preview cadence; consumers still coalesce latest-only.
-        if changed || (newer && last.elapsed() >= Duration::from_micros(8_333)) {
+        if changed || (newer && next.is_none_or(|deadline| now >= deadline)) {
             let prefix = self.fixed_prefix(state)?;
             *latest.lock().expect("prefix publication lock") = Some(prefix);
-            *last = Instant::now();
+            // Snapshot construction and publication may consume the remaining
+            // period. Skip expired deadlines instead of immediately catching up.
+            *next = Some(crate::preview_cadence::advance(
+                if changed { None } else { *next },
+                clock(),
+                crate::preview_cadence::DEFAULT_PERIOD,
+            ));
         }
         Ok(())
     }
@@ -1480,9 +1577,7 @@ impl SessionOwner {
         latest_snapshot: &Arc<Mutex<Option<Arc<SessionSnapshot>>>>,
     ) -> Result<(), String> {
         match ack.command {
-            CommandTag::Discover => {
-                state.lock().expect("application status lock").devices = ack.devices;
-            }
+            CommandTag::Discover => {} // Device catalogs are published by the control driver.
             CommandTag::Start => {
                 let selected = state
                     .lock()
@@ -1799,6 +1894,151 @@ mod tests {
             retired_snapshots: Vec::new(),
             limit_pause_requested: false,
         }
+    }
+
+    #[test]
+    fn automatic_prefix_uses_sixty_hz_without_dropping_dual_device_records() {
+        let mut owner = owner();
+        owner.generation = 1;
+        for key in [1, 2] {
+            let mut session = Session::default_with_metadata(Default::default()).unwrap();
+            session.begin_collecting(1_000_000, true, true).unwrap();
+            owner.sessions.push((key, session));
+        }
+        let state = Arc::new(Mutex::new(AppStatus {
+            phase: CapturePhase::Collecting,
+            complete: true,
+            ..AppStatus::default()
+        }));
+        let first = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(None));
+        let mut next = None;
+        let t = Instant::now();
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || t)
+            .unwrap();
+        let old = latest.lock().unwrap().clone().unwrap();
+        let records: Vec<_> = (0..8)
+            .map(|i| clicksync_core::protocol::replay_record(i, 1, (i % 2 + 1) as u32))
+            .collect();
+        owner
+            .append_records(1, &records[..4], &state, &first, &AtomicU64::new(0))
+            .unwrap();
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                t + Duration::from_millis(9)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&old, latest.lock().unwrap().as_ref().unwrap()));
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                t + Duration::from_millis(18)
+            })
+            .unwrap();
+        let middle = latest.lock().unwrap().clone().unwrap();
+        assert_eq!(middle.received_sequence, 4);
+        assert_eq!(next, Some(t + crate::preview_cadence::DEFAULT_PERIOD * 2));
+        owner
+            .append_records(1, &records[4..], &state, &first, &AtomicU64::new(0))
+            .unwrap();
+        // Explicit requests bypass automatic preview throttling.
+        let explicit = owner.fixed_prefix(&state).unwrap();
+        assert_eq!(explicit.received_sequence, 8);
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                t + Duration::from_millis(34)
+            })
+            .unwrap();
+        let current = latest.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            (current.received_sequence, current.received_records),
+            (8, 8)
+        );
+        for (key, snapshot) in &current.datasets {
+            assert_eq!(snapshot.capture_evidence().received_sequence, Some(8));
+            let ticks: Vec<_> = snapshot.events().map(|e| e.raw_capture_ticks).collect();
+            let expected: Vec<_> = records
+                .iter()
+                .filter(|r| r.device_key == *key)
+                .map(|r| r.record.raw_capture_ticks)
+                .collect();
+            assert_eq!(ticks, expected);
+        }
+        assert_eq!(old.datasets[0].1.event_count(), 0);
+        assert_eq!(middle.datasets[0].1.event_count(), 2);
+        // Metadata and integrity transitions must bypass the next deadline.
+        state.lock().unwrap().phase = CapturePhase::Draining;
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                t + Duration::from_millis(35)
+            })
+            .unwrap();
+        assert_eq!(
+            latest.lock().unwrap().as_ref().unwrap().phase,
+            CapturePhase::Draining
+        );
+        owner.fault(&state, "test capture failure".into());
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                t + Duration::from_millis(36)
+            })
+            .unwrap();
+        assert!(!latest.lock().unwrap().as_ref().unwrap().complete);
+    }
+
+    #[test]
+    fn automatic_prefix_skips_deadlines_elapsed_during_snapshot_publication() {
+        let mut owner = owner();
+        owner.generation = 1;
+        let mut session = Session::default_with_metadata(Default::default()).unwrap();
+        session.begin_collecting(1_000_000, true, true).unwrap();
+        owner.sessions.push((1, session));
+        let state = Arc::new(Mutex::new(AppStatus {
+            phase: CapturePhase::Collecting,
+            complete: true,
+            ..AppStatus::default()
+        }));
+        let first = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(None));
+        let mut next = None;
+        let t = Instant::now();
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || t)
+            .unwrap();
+        let record = clicksync_core::protocol::replay_record(0, 1, 1);
+        owner
+            .append_records(1, &[record], &state, &first, &AtomicU64::new(0))
+            .unwrap();
+        let finished = t + Duration::from_millis(80);
+        let mut times = [t + Duration::from_millis(17), finished].into_iter();
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                times.next().expect("admission and publication completion")
+            })
+            .unwrap();
+        assert!(times.next().is_none());
+        assert_eq!(next, Some(finished + crate::preview_cadence::DEFAULT_PERIOD));
+        let published = latest.lock().unwrap().clone().unwrap();
+        let record = clicksync_core::protocol::replay_record(1, 1, 1);
+        owner
+            .append_records(1, &[record], &state, &first, &AtomicU64::new(0))
+            .unwrap();
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                finished + Duration::from_millis(1)
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &published,
+            latest.lock().unwrap().as_ref().unwrap()
+        ));
+        assert_eq!(published.received_sequence, 1);
+        owner
+            .publish_latest_prefix_with_clock(&state, &latest, &mut next, || {
+                finished + Duration::from_millis(17)
+            })
+            .unwrap();
+        assert_eq!(latest.lock().unwrap().as_ref().unwrap().received_sequence, 2);
     }
 
     #[test]

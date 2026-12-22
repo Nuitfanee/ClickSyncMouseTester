@@ -1,4 +1,4 @@
-use crate::chart::ChartResult;
+use crate::chart::{ChartResult, FocusViewport, TimeWindow, ViewMode};
 use clicksync_chart::gpu::{
     GpuError, PublishedChartLayer, RenderSpec, Renderer, ResourceLimits, ResourceReport, Viewport,
 };
@@ -10,9 +10,41 @@ use serde::Serialize;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 mod axes;
+mod linked_values;
+mod trajectory_gaps;
+mod inspection_card;
+mod trajectory_hover;
+pub(crate) use trajectory_hover::{InspectionAction, InspectionMode, ReportBadges, ReportMarkBadge};
 #[cfg(test)]
 mod trajectory_tests;
 mod value_axis;
+
+const LINKED_POINT_RADIUS: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) enum ViewPreset {
+    Global,
+    Focus,
+    Follow,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SavedViewport {
+    pub viewport: Viewport,
+    preset: Option<ViewPreset>,
+    fixed: bool,
+    time_context: bool,
+}
+
+impl SavedViewport {
+    pub(crate) fn is_fixed(self) -> bool {
+        self.fixed
+    }
+
+    pub(crate) fn has_time_context(self) -> bool {
+        self.time_context
+    }
+}
 
 #[derive(Clone)]
 struct Presentation {
@@ -20,6 +52,7 @@ struct Presentation {
     layer: PublishedChartLayer,
     result: Arc<ChartResult>,
     viewport_revision: u64,
+    display: Option<Arc<crate::chart::lod::Display>>,
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -42,15 +75,34 @@ pub struct ChartViewReport {
     pub outer_bounds: [f32; 4],
     pub resources: Option<ResourceReport>,
     pub error: Option<String>,
+    pub aggregated: bool,
+    pub source_primitives: usize,
+    pub display_primitives: usize,
+    pub display_resource_wait: bool,
+    pub display_state: String,
+    pub display_error: Option<String>,
 }
 
 pub struct ChartView {
     result: Arc<ChartResult>,
+    display_service: Option<Arc<crate::chart::lod::Service>>,
+    display_handle: Option<Arc<crate::chart::lod::Handle>>,
+    generation_display: Option<Arc<crate::chart::lod::Display>>,
+    generation_started: Option<std::time::Instant>,
+    generation_draw_start: u64,
+    slow_observations: u32,
+    last_visible_primitives: u64,
     renderer: Option<Renderer>,
     generation: Option<(Arc<ChartResult>, RenderSpec, u64)>,
     displayed: Option<Presentation>,
     pending_presentation: Option<Presentation>,
     viewport: Viewport,
+    // An inspected report can extend the displayed Y range without altering the user's viewport.
+    linked_values: linked_values::LinkedValues,
+    view_preset: Option<ViewPreset>,
+    time_context: bool,
+    focus_empty: bool,
+    focus_cache: Option<(TimeWindow, FocusViewport)>,
     trajectory_base: Option<Viewport>,
     value_axis: value_axis::Stability,
     viewport_revision: u64,
@@ -58,20 +110,25 @@ pub struct ChartView {
     axis_gutter: f32,
     axes: axes::Cache,
     drag: Option<(Point<Pixels>, Viewport, [bool; 2])>,
+    click_or_pan: bool,
     report: ChartViewReport,
     dataset: usize,
     fixed: bool,
     overlay: bool,
     overlay_viewport: Option<Viewport>,
     hover: Option<(usize, clicksync_chart::Point)>,
+    inspection: trajectory_hover::Inspection,
     histogram_hover: Option<clicksync_chart::analysis::histogram::HistogramBin>,
     limits: ResourceLimits,
+    layer_budget: Option<clicksync_chart::gpu::LayerBudget>,
+    resize_preview: bool,
+    surface_target: Option<(u32, u32, u64)>,
     capacity_blocked: Option<(u32, u32, u64)>,
     workspace_style: bool,
     dark: bool,
     english: bool,
     trajectory: bool,
-    linked: Option<(u64, Vec<clicksync_chart::Point>)>,
+    linked: Option<(u64, Vec<clicksync_chart::Point>, Option<usize>)>,
 }
 
 impl ChartView {
@@ -90,11 +147,23 @@ impl ChartView {
         let viewport = result.viewport(key)?;
         Ok(Self {
             result,
+            display_service: None,
+            display_handle: None,
+            generation_display: None,
+            generation_started: None,
+            generation_draw_start: 0,
+            slow_observations: 0,
+            last_visible_primitives: 0,
             renderer: None,
             generation: None,
             displayed: None,
             pending_presentation: None,
             viewport,
+            linked_values: Default::default(),
+            view_preset: None,
+            time_context: false,
+            focus_empty: false,
+            focus_cache: None,
             trajectory_base: None,
             value_axis: value_axis::Stability::default(),
             viewport_revision: 1,
@@ -102,14 +171,19 @@ impl ChartView {
             axis_gutter: 48.0,
             axes: axes::Cache::default(),
             drag: None,
+            click_or_pan: false,
             report: ChartViewReport::default(),
             dataset: 0,
             fixed: false,
             overlay: false,
             overlay_viewport: None,
             hover: None,
+            inspection: Default::default(),
             histogram_hover: None,
             limits,
+            layer_budget: None,
+            resize_preview: false,
+            surface_target: None,
             capacity_blocked: None,
             workspace_style: false,
             dark: false,
@@ -119,10 +193,66 @@ impl ChartView {
         })
     }
 
+    pub(crate) fn set_display_service(&mut self, service: Arc<crate::chart::lod::Service>) {
+        self.display_service = Some(service);
+    }
+    pub(crate) fn take_display_update(&mut self) -> bool {
+        self.display_handle
+            .as_ref()
+            .is_some_and(|h| h.take_changed())
+    }
+    pub(crate) fn display_failure(&self) -> Option<(bool, String)> {
+        let handle = self.display_handle.as_ref()?;
+        handle.failure().map(|error| (handle.status() == crate::chart::lod::DisplayStatus::ResourceWait, error))
+    }
+    pub(crate) fn retry_display(&self) {
+        if let Some(handle) = &self.display_handle { handle.retry(); }
+    }
+    pub(crate) fn aggregated(&self) -> bool {
+        self.displayed
+            .as_ref()
+            .and_then(|p| p.display.as_ref())
+            .is_some_and(|d| d.aggregated)
+    }
+    pub(crate) fn paint_display_status(&self, window: &mut Window, cx: &mut App) {
+        window.paint_quad(fill(
+            Bounds {
+                origin: self.bounds.origin + point(px(4.0), px(4.0)),
+                size: size(px(if self.english { 256.0 } else { 164.0 }), px(25.0)),
+            },
+            rgb(crate::ui::design::Palette::for_theme(self.dark).panel),
+        ));
+        chart_text(
+            if self.english {
+                "Aggregated display · exact readout"
+            } else {
+                "聚合显示 · 读数精确"
+            }
+            .into(),
+            self.bounds.origin + point(px(8.0), px(8.0)),
+            window,
+            cx,
+            self.workspace_style,
+            self.dark,
+        );
+    }
     pub fn report(&self) -> ChartViewReport {
         let mut report = self.report.clone();
+        let display_state = self.display_handle.as_ref().map_or(crate::chart::lod::DisplayStatus::Idle, |h| h.status());
+        report.display_resource_wait = display_state == crate::chart::lod::DisplayStatus::ResourceWait;
+        report.display_state = format!("{display_state:?}");
+        report.display_error = self.display_handle.as_ref().and_then(|h| h.failure());
         if let Some(presentation) = &self.displayed {
             let version = &presentation.layer.version;
+            report.aggregated = presentation.display.as_ref().is_some_and(|d| d.aggregated);
+            report.source_primitives = presentation
+                .display
+                .as_ref()
+                .map_or(0, |d| d.source_primitives);
+            report.display_primitives = presentation
+                .display
+                .as_ref()
+                .map_or(0, |d| d.display_primitives);
             report.processed_end = version.processed_end;
             report.layer_end = version.published_end;
             report.request_id = version.spec.request_id;
@@ -137,14 +267,54 @@ impl ChartView {
         self.result.clone()
     }
     #[cfg(feature = "ui-restoration-probe")]
+    pub(crate) fn preview_value_axis(
+        &mut self,
+        elapsed: std::time::Duration,
+    ) -> Result<(), String> {
+        let target = self.result.workspace_viewport(self.dataset_key())?;
+        let full = self.result.full_workspace_viewport(self.dataset_key())?;
+        let mut viewport = Viewport {
+            origin: clicksync_chart::Point {
+                x: target.origin.x,
+                y: full.origin.y,
+            },
+            width: target.width,
+            height: full.height,
+        };
+        let mut stability = value_axis::Stability::default();
+        let start = std::time::Instant::now();
+        let end = elapsed.as_millis() as u64;
+        for millis in (0..end).step_by(16).chain(std::iter::once(end)) {
+            viewport = stability.update(
+                viewport,
+                target,
+                start + std::time::Duration::from_millis(millis),
+                true,
+            );
+        }
+        // Replay the real controller on a virtual result clock, then let the
+        // normal native GPU path render each range without running capture.
+        self.set_viewport(viewport, true);
+        self.view_preset = Some(ViewPreset::Focus);
+        Ok(())
+    }
+    #[cfg(feature = "ui-restoration-probe")]
     pub(crate) fn convergence_for_report(&self) -> serde_json::Value {
         serde_json::json!({
             "ready": self.ready(),
             "displayed": self.displayed_request_id(),
             "latest": self.result.request.id,
+            "latest_stage": format!("{:?}", self.result.stage),
+            "latest_phase": format!("{:?}", self.result.request.prefix.phase),
+            "presented_stage": self.displayed.as_ref().map(|p| format!("{:?}", p.result.stage)),
+            "presented_phase": self.displayed.as_ref().map(|p| format!("{:?}", p.result.request.prefix.phase)),
+            "linked_request": self.linked.as_ref().map(|(id, _, _)| *id),
+            "linked_points": self.linked.as_ref().map_or(0, |(_, points, _)| points.len()),
+            "marker_current": self.linked.as_ref().is_some_and(|(id, points, _)|
+                self.displayed_request_id() == Some(*id) && !points.is_empty()),
             "revision": self.viewport_revision,
             "displayed_revision": self.displayed.as_ref().map(|p| p.viewport_revision),
-            "displayed_viewport_current": self.displayed.as_ref().map(|p| p.layer.version.spec.viewport == self.viewport),
+            "displayed_viewport_current": self.displayed.as_ref().map(|p| p.layer.version.spec.viewport == self.viewport()),
             "target": self.group_target().map(|(r, _, revision)| (r.request.id, revision)),
         })
     }
@@ -154,17 +324,68 @@ impl ChartView {
         self.pending_presentation = self.displayed.clone();
     }
     pub fn set_result(&mut self, result: Arc<ChartResult>) -> Result<(), String> {
+        // Frozen statistics enrich the exact same geometry. Publish metadata
+        // with its displayed version without redrawing or reuploading the layer.
+        if self.result.request.id == result.request.id
+            && self.result.stage == crate::chart::ChartStage::Geometry
+            && result.stage == crate::chart::ChartStage::Complete
+            && self.result.datasets.len() == result.datasets.len()
+            && self
+                .result
+                .datasets
+                .iter()
+                .zip(&result.datasets)
+                .all(|(a, b)| Arc::ptr_eq(&a.scene, &b.scene))
+        {
+            for presentation in [&mut self.displayed, &mut self.pending_presentation]
+                .into_iter()
+                .flatten()
+            {
+                if presentation.result.request.id == result.request.id
+                    && presentation
+                        .result
+                        .datasets
+                        .iter()
+                        .zip(&result.datasets)
+                        .all(|(old, new)| Arc::ptr_eq(&old.scene, &new.scene))
+                {
+                    presentation.result = result.clone();
+                }
+            }
+            if let Some((generating, _, _)) = &mut self.generation
+                && generating.request.id == result.request.id
+                && generating
+                    .datasets
+                    .iter()
+                    .zip(&result.datasets)
+                    .all(|(old, new)| Arc::ptr_eq(&old.scene, &new.scene))
+            {
+                *generating = result.clone();
+            }
+            self.result = result;
+            return Ok(());
+        }
+        let stage_changed = self.result.stage != result.stage;
+        // Identical pixels do not imply identical readout/phase metadata. A
+        // frozen result must leave the live presentation even in a fixed view.
+        let frozen_publication_changed = result.request.prefix.phase
+            != crate::backend::CapturePhase::Collecting
+            && (self.result.publication_version() != result.publication_version()
+                || self.result.request.prefix.phase != result.request.prefix.phase);
+        let result_changed = !Arc::ptr_eq(&self.result, &result);
+        if result_changed {
+            self.focus_cache = None;
+        }
         let range_changed = self.result.request.analysis.as_ref().and_then(|a| a.range)
             != result.request.analysis.as_ref().and_then(|a| a.range);
-        let axes_changed = self.result.request.parameters.metric
-            != result.request.parameters.metric
-            || self.result.request.parameters.time_basis != result.request.parameters.time_basis
-            || self.result.request.parameters.histogram != result.request.parameters.histogram
-            || self.result.request.kind != result.request.kind;
+        let axes_changed = !self.result.request.same_plot_axes(&result.request);
         if range_changed || axes_changed {
             self.value_axis = value_axis::Stability::default();
             if !self.trajectory {
                 self.fixed = false;
+                self.view_preset = None;
+                self.time_context = false;
+                self.focus_empty = false;
             }
         }
         if axes_changed {
@@ -174,12 +395,23 @@ impl ChartView {
             || self.result.request.prefix.generation != result.request.prefix.generation
             || self.result.datasets.get(self.dataset).map(|d| d.device_key)
                 != result.datasets.get(self.dataset).map(|d| d.device_key);
+        if replaced || axes_changed || range_changed || self.result.request.id != result.request.id {
+            self.clear_linked_value_reveal();
+        }
+        if replaced || axes_changed || range_changed {
+            self.display_handle = None;
+            self.slow_observations = 0;
+            self.last_visible_primitives = 0;
+        }
         if replaced {
             self.value_axis = value_axis::Stability::default();
             self.axis_gutter = 48.0;
             self.displayed = None;
             self.pending_presentation = None;
             self.fixed = false;
+            self.view_preset = None;
+            self.time_context = false;
+            self.focus_empty = false;
             self.trajectory_base = None;
         }
         let same_input = !replaced
@@ -208,8 +440,9 @@ impl ChartView {
                 && self.result.request.kind == result.request.kind
                 && self.result.request.view == result.request.view
                 && self.result.datasets.len() == result.datasets.len()
-                && (matches!(result.request.view, crate::chart::ViewMode::Follow { .. })
-                    || (result.request.view == crate::chart::ViewMode::FullSession
+                && (matches!(result.request.view, ViewMode::Follow { .. })
+                    || (result.request.view == ViewMode::FullSession
+                        && !result.request.global_polling_rate_view()
                         && result.request.prefix.phase == crate::backend::CapturePhase::Collecting))
                 && self
                     .result
@@ -217,7 +450,8 @@ impl ChartView {
                     .iter()
                     .zip(&result.datasets)
                     .all(|(old, new)| {
-                        !old.geometry.is_empty()
+                        // An unchanged empty device does not affect the shared axis.
+                        old.geometry.is_empty() == new.geometry.is_empty()
                             && old.value_band_for(self.result.request.view).is_some()
                                 == new.value_band_for(result.request.view).is_some()
                     })
@@ -245,18 +479,30 @@ impl ChartView {
             && same_visible_geometry(
                 &self.result.datasets[self.dataset],
                 &result.datasets[self.dataset],
-                self.viewport,
+                self.viewport(),
             );
         self.result = result;
-        if !unchanged_visible {
+        if !self.fixed {
+            self.view_preset = self.default_view_preset();
+            self.time_context = false;
+            self.focus_empty = false;
+        } else if result_changed && self.view_preset == Some(ViewPreset::Focus) {
+            self.focus_empty = !self.time_window_has_data(self.viewport.into());
+        }
+        if !unchanged_visible || stage_changed || frozen_publication_changed {
             self.viewport_revision += 1;
         }
         Ok(())
     }
     pub fn close(&mut self) {
+        self.display_handle = None;
+        self.generation_display = None;
+        self.generation_started = None;
+        self.surface_target = None;
         self.axes = axes::Cache::default();
         self.drag = None;
         self.linked = None;
+        self.clear_linked_value_reveal();
         self.displayed = None;
         self.pending_presentation = None;
         self.generation = None;
@@ -271,7 +517,73 @@ impl ChartView {
             self.viewport_revision += 1;
         }
     }
+    pub(crate) fn set_layer_budget(&mut self, budget: clicksync_chart::gpu::LayerBudget) {
+        assert!(
+            self.renderer.is_none(),
+            "attach the workspace budget before rendering"
+        );
+        self.layer_budget = Some(budget);
+    }
+    pub(crate) fn set_layer_limit(&mut self, bytes: usize) {
+        if self.limits.layer_bytes != bytes {
+            self.limits.layer_bytes = bytes;
+            self.capacity_blocked = None;
+            self.report.error = None;
+            if self.surface_target.is_some_and(|(width, height, _)| {
+                (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(8)
+                    > bytes
+            }) {
+                // Re-admit a formerly displayed size when a tighter quota can
+                // no longer hold its required pair of targets.
+                self.viewport_revision += 1;
+            }
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_layer_limit(bytes);
+            }
+        }
+    }
+    pub(crate) fn set_resize_preview(&mut self, preview: bool) {
+        self.resize_preview = preview;
+        if preview {
+            self.drag_end();
+            self.clear_hover();
+        }
+    }
+    pub(crate) fn allocated_layer_bytes(&self) -> usize {
+        self.renderer
+            .as_ref()
+            .map_or(0, |renderer| renderer.report().layer_bytes)
+    }
+    pub(crate) fn layer_bytes_for_bounds(&self, outer: Bounds<Pixels>, scale: f32) -> usize {
+        let right = if self.result.request.kind == clicksync_chart::gpu::PlotKind::Histogram {
+            44.0
+        } else {
+            8.0
+        };
+        let width = ((f32::from(outer.size.width) - self.axis_gutter.max(48.0) - right).max(1.0)
+            * scale)
+            .round() as usize;
+        let height = ((f32::from(outer.size.height) - 38.0).max(1.0) * scale).round() as usize;
+        width.saturating_mul(height).saturating_mul(4)
+    }
+    /// Retire pixels only. An unfinished hidden generation requires a cold
+    /// renderer retirement; completed renderers keep their resident geometry.
+    pub(crate) fn release_pixels(&mut self) {
+        if self.renderer.as_ref().is_some_and(Renderer::is_generating) {
+            self.close();
+            return;
+        }
+        self.displayed = None;
+        self.pending_presentation = None;
+        self.capacity_blocked = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.release_displayed_layer();
+        }
+    }
     pub fn set_theme(&mut self, dark: bool, english: bool) {
+        let initial = !self.workspace_style;
         if !self.workspace_style || self.dark != dark {
             self.viewport_revision += 1;
         }
@@ -285,6 +597,9 @@ impl ChartView {
             self.trajectory_base = None;
         }
         self.workspace_style = true;
+        if initial && !self.fixed {
+            self.view_preset = self.default_view_preset();
+        }
         self.dark = dark;
         self.english = english;
     }
@@ -298,6 +613,7 @@ impl ChartView {
     }
     pub fn fit_trajectory(&mut self) {
         self.drag_end();
+        self.clear_linked_value_reveal();
         let key = self.result.datasets[self.dataset].device_key;
         let fitted = if self.workspace_style {
             self.result.full_workspace_viewport(key)
@@ -306,12 +622,49 @@ impl ChartView {
         };
         if let Ok(viewport) = fitted {
             self.set_viewport(viewport, true);
+            self.view_preset = Some(ViewPreset::Global);
+            self.time_context = false;
         }
     }
     pub(crate) fn fit_focus(&mut self) {
         self.drag_end();
-        if let Ok(viewport) = self.result.focus_workspace_viewport(self.dataset_key()) {
-            self.set_viewport(viewport, true);
+        self.clear_linked_value_reveal();
+        if !self.result.request.supports_focus() {
+            self.fit_trajectory();
+            return;
+        }
+        if self.view_preset == Some(ViewPreset::Focus)
+            && self
+                .focus_cache
+                .is_some_and(|(_, fitted)| fitted.viewport == self.viewport)
+        {
+            return;
+        }
+        if let Ok(window) = self.result.focus_time_window(
+            self.dataset_key(),
+            self.time_context.then_some(self.viewport),
+        ) {
+            self.fit_focus_window(window);
+        }
+    }
+
+    fn fit_focus_window(&mut self, window: TimeWindow) {
+        self.clear_linked_value_reveal();
+        let fitted = self
+            .focus_cache
+            .filter(|(cached, _)| *cached == window)
+            .map(|(_, fitted)| fitted)
+            .or_else(|| {
+                self.result
+                    .focus_window_viewport(self.dataset_key(), window)
+                    .ok()
+            });
+        if let Some(fitted) = fitted {
+            self.set_viewport(fitted.viewport, true);
+            self.view_preset = Some(ViewPreset::Focus);
+            self.time_context = true;
+            self.focus_empty = !fitted.has_data;
+            self.focus_cache = Some((window, fitted));
         }
     }
     fn fit_trajectory_aspect(&mut self, aspect: f64) {
@@ -329,17 +682,86 @@ impl ChartView {
             return Err("unknown chart dataset".into());
         }
         self.dataset = index;
+        self.linked_values.clear();
         self.value_axis = value_axis::Stability::default();
         self.overlay = index > 0;
         self.viewport = self
             .result
             .viewport(self.result.datasets[index].device_key)?;
         self.trajectory_base = None;
+        self.view_preset = None;
         self.viewport_revision += 1;
         Ok(())
     }
     pub fn viewport(&self) -> Viewport {
-        self.viewport
+        self.linked_values.viewport(self.viewport)
+    }
+
+    fn default_view_preset(&self) -> Option<ViewPreset> {
+        if !self.workspace_style {
+            return None;
+        }
+        if !self.is_time_plot() || self.result.request.global_polling_rate_view() {
+            Some(ViewPreset::Global)
+        } else if matches!(self.result.request.view, ViewMode::Follow { .. }) {
+            Some(ViewPreset::Follow)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn view_preset(&self) -> Option<ViewPreset> {
+        self.view_preset
+    }
+
+    pub(crate) fn saved_viewport(&self) -> SavedViewport {
+        SavedViewport {
+            viewport: self.viewport,
+            preset: self.view_preset,
+            fixed: self.fixed,
+            time_context: self.time_context,
+        }
+    }
+
+    pub(crate) fn restore_viewport(&mut self, saved: SavedViewport) {
+        // Saved viewports contain user intent, not facts about an older result.
+        // The no-op path is used every frame by overlays; it must stay query-free.
+        let focus_empty = saved.preset == Some(ViewPreset::Focus)
+            && if self.view_preset == Some(ViewPreset::Focus)
+                && TimeWindow::from(self.viewport) == TimeWindow::from(saved.viewport)
+            {
+                self.focus_empty
+            } else {
+                !self.time_window_has_data(saved.viewport.into())
+            };
+        self.set_viewport(saved.viewport, saved.fixed);
+        self.view_preset = saved.preset;
+        self.time_context = saved.has_time_context();
+        self.focus_empty = focus_empty;
+    }
+
+    pub(crate) fn sync_overlay_viewport(&mut self, primary: &Self) {
+        let previous = self.viewport();
+        let revision = self.viewport_revision;
+        self.restore_viewport(primary.saved_viewport());
+        // One panel has one displayed value axis, even when the selected report belongs to B.
+        self.linked_values.inherit(&primary.linked_values);
+        if self.viewport_revision == revision && self.viewport() != previous {
+            self.viewport_revision += 1;
+        }
+    }
+
+    fn time_window_has_data(&self, window: TimeWindow) -> bool {
+        self.result.datasets.iter().any(|dataset| {
+            dataset
+                .hit_index
+                .time_bounds(dataset.plot_origin, Some((window.start, window.width)))
+                .is_some()
+        })
+    }
+
+    pub(crate) fn focus_window_empty(&self) -> bool {
+        self.focus_empty
     }
 
     pub(crate) fn is_time_plot(&self) -> bool {
@@ -349,12 +771,50 @@ impl ChartView {
         )
     }
 
+    pub(crate) fn shares_time_input(&self, source: &Self) -> bool {
+        if !self.is_time_plot() || !source.is_time_plot() {
+            return false;
+        }
+        let current = &self.result.request;
+        let source = &source.result.request;
+        current.source_version == source.source_version
+            && current.prefix.generation == source.prefix.generation
+            && current.prefix.received_sequence == source.prefix.received_sequence
+            && current.parameters.time_basis == source.parameters.time_basis
+            && current
+                .analysis
+                .as_ref()
+                .and_then(|analysis| analysis.range)
+                == source.analysis.as_ref().and_then(|analysis| analysis.range)
+    }
+
     pub(crate) fn sync_time_view(&mut self, source: Viewport) {
         if self.is_time_plot() {
             let mut next = self.viewport;
             next.origin.x = shift_view(next.origin.x, source.origin.x.relative_to(next.origin.x));
             next.width = source.width;
-            self.set_viewport(next, true);
+            if next != self.viewport {
+                self.set_viewport(next, true);
+            }
+        }
+    }
+
+    pub(crate) fn sync_time_preset(&mut self, source: SavedViewport) {
+        if !self.is_time_plot() {
+            return;
+        }
+        match source.preset {
+            Some(ViewPreset::Focus) => self.fit_focus_window(source.viewport.into()),
+            Some(ViewPreset::Global) => {
+                self.fit_trajectory();
+                let mut next = self.viewport;
+                next.origin.x = source.viewport.origin.x;
+                next.width = source.viewport.width;
+                self.set_viewport(next, true);
+                self.view_preset = Some(ViewPreset::Global);
+                self.time_context = false;
+            }
+            _ => self.sync_time_view(source.viewport),
         }
     }
 
@@ -362,7 +822,7 @@ impl ChartView {
         if !self.is_time_plot() || self.is_dragging() {
             return false;
         }
-        let Some((request, points)) = &self.linked else {
+        let Some((request, points, _)) = &self.linked else {
             return false;
         };
         if self.displayed_request_id() != Some(*request) {
@@ -372,6 +832,38 @@ impl ChartView {
             return false;
         };
         self.reveal_time(point.x)
+    }
+
+    pub(crate) fn reveal_linked_values(&mut self, points: &[clicksync_chart::Point]) -> bool {
+        if !self.is_time_plot() || self.is_dragging() {
+            return false;
+        }
+        let pixels = f64::from(f32::from(self.bounds.size.height));
+        let changed = self.linked_values.reveal(self.viewport, pixels, points);
+        if changed {
+            self.viewport_revision += 1;
+        }
+        changed
+    }
+
+    pub(crate) fn pending_linked_value_settle(&self) -> bool {
+        self.linked_values.pending()
+    }
+
+    pub(crate) fn settle_linked_values(&mut self) -> bool {
+        let changed = self.linked_values.settle(self.viewport);
+        if changed {
+            self.viewport_revision += 1;
+        }
+        changed
+    }
+
+    pub(crate) fn clear_linked_value_reveal(&mut self) -> bool {
+        if !self.linked_values.clear() {
+            return false;
+        }
+        self.viewport_revision += 1;
+        true
     }
 
     fn reveal_time(&mut self, time: clicksync_chart::Coordinate) -> bool {
@@ -410,6 +902,23 @@ impl ChartView {
     }
     pub fn set_viewport(&mut self, viewport: Viewport, fixed: bool) {
         self.value_axis = value_axis::Stability::default();
+        if viewport.origin.y != self.viewport.origin.y || viewport.height != self.viewport.height {
+            self.linked_values.clear();
+        }
+        if !fixed {
+            self.time_context = false;
+        } else if self.is_time_plot()
+            && (viewport.origin.x != self.viewport.origin.x
+                || viewport.width != self.viewport.width)
+        {
+            self.time_context = true;
+        }
+        self.focus_empty = false;
+        self.view_preset = if fixed {
+            None
+        } else {
+            self.default_view_preset()
+        };
         if self.viewport != viewport || self.fixed != fixed {
             self.viewport = viewport;
             self.trajectory_base = None;
@@ -428,6 +937,9 @@ impl ChartView {
     }
     pub(crate) fn visible_gap_statistics(&self) -> Option<crate::chart::gaps::GapStatistics> {
         let presentation = self.displayed.as_ref()?;
+        if presentation.result.request.kind == clicksync_chart::gpu::PlotKind::Trajectory {
+            return None;
+        }
         let index = presentation.result.datasets[self.dataset].gaps.as_ref()?;
         let viewport = self.paint_viewport(presentation);
         let start = viewport.origin.x.value();
@@ -436,8 +948,11 @@ impl ChartView {
     fn paint_viewport(&self, presentation: &Presentation) -> Viewport {
         if let Some(viewport) = self.overlay_viewport.filter(|_| self.overlay) {
             viewport
-        } else if self.fixed {
-            self.viewport
+        } else if (self.fixed || self.resize_preview || self.linked_values.active())
+            && presentation.result.request.parameters.time_basis
+                == self.result.request.parameters.time_basis
+        {
+            self.viewport()
         } else {
             presentation.layer.version.spec.viewport
         }
@@ -467,26 +982,28 @@ impl ChartView {
         request: u64,
         key: u32,
         mut points: Vec<clicksync_chart::Point>,
+        source_index: Option<usize>,
     ) {
-        if self.result.datasets[self.dataset].device_key == key {
-            if self.result.request.kind == clicksync_chart::gpu::PlotKind::Histogram
-                && self.result.datasets.len() > 1
+        if let Some(presentation) = &self.displayed
+            && presentation.result.request.id == request
+            && presentation.result.datasets[self.dataset].device_key == key
+        {
+            let result = &presentation.result;
+            if result.request.kind == clicksync_chart::gpu::PlotKind::Histogram
+                && result.datasets.len() > 1
             {
-                let count = self.result.datasets.len() as f64;
-                let bins = &self.result.datasets[self.dataset].histogram;
+                let count = result.datasets.len();
+                let bins = &result.datasets[self.dataset].histogram;
                 for point in &mut points {
                     if let Some(bin) = crate::chart::histogram_bin(bins, point.x.value())
                         .and_then(|index| bins.get(index))
                     {
-                        let width = bin.maximum - bin.minimum;
-                        let offset = (self.dataset as f64 + 0.5) * width / count
-                            - width / 2.0
-                            - 0.82 / count * width / 2.0;
-                        point.x = clicksync_chart::Coordinate::Scalar(point.x.value() + offset);
+                        let (center, _) = trajectory_hover::grouped_bin(*bin, self.dataset, count);
+                        point.x = clicksync_chart::Coordinate::Scalar(center);
                     }
                 }
             }
-            self.linked = Some((request, points));
+            self.linked = Some((request, points, source_index));
         }
     }
     pub fn clear_link(&mut self) {
@@ -495,15 +1012,31 @@ impl ChartView {
     pub(crate) fn clear_hover(&mut self) {
         self.hover = None;
         self.histogram_hover = None;
+        self.inspection.gap_hover = false;
+        self.inspection.card = None;
     }
     pub fn ready(&self) -> bool {
         // A group shares the GPU request ID, not each view's local revision.
-        self.displayed
-            .as_ref()
-            .is_some_and(|p| p.viewport_revision == self.viewport_revision)
+        self.displayed.as_ref().is_some_and(|p| {
+            p.viewport_revision == self.viewport_revision
+                && self.frozen_presentation_current(&p.result)
+                && self.surface_target
+                    == Some((
+                        p.layer.version.spec.width,
+                        p.layer.version.spec.height,
+                        p.layer.version.spec.device_epoch,
+                    ))
+        })
+    }
+    fn frozen_presentation_current(&self, presented: &ChartResult) -> bool {
+        self.result.request.prefix.phase == crate::backend::CapturePhase::Collecting
+            || (presented.publication_version() == self.result.publication_version()
+                && presented.request.prefix.phase == self.result.request.prefix.phase)
     }
     pub(crate) fn needs_presentation(&self, grouped: bool) -> bool {
-        !self.ready() || (grouped && self.displayed_request_id() != Some(self.result.request.id))
+        !self.resize_preview
+            && (!self.ready()
+                || (grouped && self.displayed_request_id() != Some(self.result.request.id)))
     }
     pub(crate) fn capacity_blocked(&self) -> bool {
         self.capacity_blocked.is_some()
@@ -511,7 +1044,7 @@ impl ChartView {
     pub fn can_overlay(&self, primary: &Self) -> bool {
         match (&self.displayed, &primary.displayed) {
             (Some(a), Some(b)) => {
-                a.result.request.id == b.result.request.id
+                a.result.publication_version() == b.result.publication_version()
                     && a.result.request.source_version == b.result.request.source_version
                     && self.paint_viewport(a) == primary.paint_viewport(b)
                     && a.layer.version.spec.y_down == b.layer.version.spec.y_down
@@ -548,7 +1081,7 @@ impl ChartView {
             .as_ref()
             .or(primary.displayed.as_ref());
         candidate.zip(other).is_some_and(|(a, b)| {
-            a.result.request.id == b.result.request.id
+            a.result.publication_version() == b.result.publication_version()
                 && a.result.request.source_version == b.result.request.source_version
                 && a.layer.version.spec.viewport == b.layer.version.spec.viewport
                 && a.layer.version.spec.width == b.layer.version.spec.width
@@ -566,21 +1099,41 @@ impl ChartView {
                 .as_ref()
                 .is_none_or(|p| p.result.request.id != presentation.result.request.id)
             {
-                self.hover = None;
-                self.histogram_hover = None;
+                self.clear_hover();
             }
             self.displayed = Some(presentation);
         }
     }
 
     pub fn drag_start(&mut self, position: Point<Pixels>) {
+        self.click_or_pan = false;
         let axes = self.interaction_axes(position);
         if axes != [false, false] {
-            self.drag = Some((position, self.viewport, axes));
+            self.linked_values.cancel_settle();
+            self.drag = Some((position, self.viewport(), axes));
         }
+    }
+    pub(crate) fn inspection_press(&mut self, position: Point<Pixels>, on_card: bool) {
+        if on_card {
+            // A short pane can place part of the card over the axes. Its surface still pans the plot.
+            self.linked_values.cancel_settle();
+            self.drag = Some((position, self.viewport(), [true, true]));
+            self.click_or_pan = true;
+        } else {
+            self.drag_start(position);
+            self.click_or_pan = self.bounds.contains(&position) && self.drag.is_some();
+        }
+    }
+    pub(crate) fn within_click_slop(start: Point<Pixels>, position: Point<Pixels>) -> bool {
+        f32::from(position.x - start.x).hypot(f32::from(position.y - start.y)) <= 4.0
+    }
+    pub(crate) fn inspection_click_origin(&self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        let (start, _, _) = self.drag?;
+        (self.click_or_pan && Self::within_click_slop(start, position)).then_some(start)
     }
     pub fn drag_end(&mut self) {
         self.drag = None;
+        self.click_or_pan = false;
     }
     pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
@@ -616,36 +1169,41 @@ impl ChartView {
         }
         let mut selected = 0;
         let mut nearest = f64::INFINITY;
+        let mut prefer_gap = false;
         let mut hover = None;
         let mut histogram_hover = None;
+        let mut gap_hover = false;
         for (index, view) in views.iter().enumerate() {
             if index > 0 && !view.borrow().can_overlay(&primary.borrow()) {
                 continue;
             }
             let mut view = view.borrow_mut();
-            let previous = (view.hover, view.histogram_hover);
-            view.move_pointer(position);
-            if let Some(distance) = view.hover_distance(position)
-                && distance < nearest
+            let previous = (view.hover, view.histogram_hover, view.inspection.gap_hover);
+            let (_, gap_distance) = view.move_pointer_target(position);
+            let on_gap = gap_distance.is_some();
+            if let Some(distance) = gap_distance.or_else(|| view.hover_distance(position))
+                && ((on_gap && !prefer_gap) || (on_gap == prefer_gap && distance < nearest))
             {
                 selected = index;
                 nearest = distance;
+                prefer_gap = on_gap;
                 hover = view.hover;
                 histogram_hover = view.histogram_hover;
+                gap_hover = view.inspection.gap_hover;
             }
             // Query every visible layer once, but commit only the winning hover.
-            (view.hover, view.histogram_hover) = previous;
+            (view.hover, view.histogram_hover, view.inspection.gap_hover) = previous;
         }
         let mut changed = false;
         for (index, view) in views.iter().enumerate() {
             let mut view = view.borrow_mut();
             let next = if index == selected {
-                (hover, histogram_hover)
+                (hover, histogram_hover, gap_hover)
             } else {
-                (None, None)
+                (None, None, false)
             };
-            changed |= (view.hover, view.histogram_hover) != next;
-            (view.hover, view.histogram_hover) = next;
+            changed |= (view.hover, view.histogram_hover, view.inspection.gap_hover) != next;
+            (view.hover, view.histogram_hover, view.inspection.gap_hover) = next;
         }
         Some((views[selected].clone(), changed))
     }
@@ -658,38 +1216,48 @@ impl ChartView {
         let y = f64::from(f32::from(position.y - self.bounds.origin.y));
         let width = f64::from(f32::from(self.bounds.size.width));
         let height = f64::from(f32::from(self.bounds.size.height));
-        let value = if let Some((_, point)) = self.hover {
-            point
-        } else {
-            let bin = self.histogram_hover?;
-            let count = presentation.result.datasets.len() as f64;
-            let bin_width = bin.maximum - bin.minimum;
-            let half = bin_width * if count > 1.0 { 0.82 / count } else { 1.0 } * 0.5;
-            let center = (bin.minimum + bin.maximum) * 0.5
-                + if count > 1.0 {
-                    (self.dataset as f64 + 0.5) * bin_width / count - bin_width / 2.0 - half
-                } else {
-                    0.0
-                };
-            clicksync_chart::Point {
-                x: clicksync_chart::Coordinate::Scalar(
-                    (viewport.origin.x.value() + x / width * viewport.width)
-                        .clamp(center - half, center + half),
-                ),
-                y: clicksync_chart::Coordinate::Scalar(
-                    (viewport.origin.y.value() + spec.y_fraction(y / height) * viewport.height)
-                        .clamp(0.0, bin.value),
-                ),
-            }
-        };
+        if let Some(bin) = self.histogram_hover {
+            // The horizontal slot identifies the device even above a short bar.
+            let [left, right] = clicksync_chart::gpu::histogram_bar_bounds(
+                bin,
+                self.dataset,
+                presentation.result.datasets.len(),
+            );
+            let at = viewport.origin.x.value() + x / width * viewport.width;
+            let dx = (at - at.clamp(left, right)) / viewport.width * width;
+            return Some(dx * dx);
+        }
+        let (_, value) = self.hover?;
         let dx = value.x.relative_to(viewport.origin.x) / viewport.width * width - x;
         let dy =
             spec.y_fraction(value.y.relative_to(viewport.origin.y) / viewport.height) * height - y;
         Some(dx * dx + dy * dy)
     }
 
+    #[cfg(feature = "ui-restoration-probe")]
+    pub(crate) fn pointer_diagnostic(&mut self, position: Point<Pixels>) -> serde_json::Value {
+        let saved = (self.hover, self.histogram_hover, self.inspection.gap_hover, self.report.hit_queries);
+        self.move_pointer(position);
+        let diagnostic = serde_json::json!({
+            "dataset": self.dataset_key(), "distance_squared": self.hover_distance(position),
+            "viewport": format!("{:?}", self.presented_viewport()),
+            "bounds": self.report.logical_bounds,
+            "request": self.displayed_request_id(), "ready": self.ready(),
+        });
+        (self.hover, self.histogram_hover, self.inspection.gap_hover, self.report.hit_queries) = saved;
+        diagnostic
+    }
+
     pub fn move_pointer(&mut self, position: Point<Pixels>) -> bool {
+        self.move_pointer_target(position).0
+    }
+
+    fn move_pointer_target(&mut self, position: Point<Pixels>) -> (bool, Option<f64>) {
         if let Some((start, viewport, axes)) = self.drag {
+            if self.inspection_click_origin(position).is_some() {
+                return (false, None);
+            }
+            self.click_or_pan = false;
             let dx = if axes[0] {
                 f32::from(position.x - start.x)
             } else {
@@ -703,12 +1271,15 @@ impl ChartView {
             // Derive from the press viewport; per-event integer rounding loses slow drags.
             let previous = self.viewport;
             self.pan_from(viewport, dx, dy);
-            self.hover = None;
-            self.histogram_hover = None;
-            return self.viewport != previous;
+            if !self.has_inspection() {
+                self.clear_hover();
+            }
+            return (self.viewport != previous, None);
         }
         let old_hover = self.hover;
         let old_histogram = self.histogram_hover;
+        let old_gap = std::mem::take(&mut self.inspection.gap_hover);
+        let mut gap_distance = None;
         if self.bounds.contains(&position)
             && let Some(presentation) = &self.displayed
         {
@@ -729,17 +1300,20 @@ impl ChartView {
                 self.hover = None;
             } else {
                 self.histogram_hover = None;
-                self.hover = dataset
-                    .hit_index
-                    .nearest(
-                        viewport.origin,
-                        [x * viewport.width, y * viewport.height],
-                        [
-                            f32::from(self.bounds.size.width) as f64 / viewport.width,
-                            f32::from(self.bounds.size.height) as f64 / viewport.height,
-                        ],
-                    )
-                    .map(|sample| (sample.source_index, sample.point));
+                let cursor = [x * viewport.width, y * viewport.height];
+                let scale = [
+                    f32::from(self.bounds.size.width) as f64 / viewport.width,
+                    f32::from(self.bounds.size.height) as f64 / viewport.height,
+                ];
+                self.hover = if let Some(hit) = self.trajectory_gap_hit(position) {
+                    self.inspection.gap_hover = true;
+                    gap_distance = Some(hit.distance_squared);
+                    Some(hit.report)
+                } else {
+                    dataset.hit_index
+                        .nearest(viewport.origin, cursor, scale)
+                        .map(|sample| (sample.source_index, sample.point))
+                };
             }
             if self.hover.is_some() || self.histogram_hover.is_some() {
                 self.report.hit_queries += 1;
@@ -748,14 +1322,22 @@ impl ChartView {
             self.hover = None;
             self.histogram_hover = None;
         }
-        self.hover != old_hover || self.histogram_hover != old_histogram
+        (
+            self.hover != old_hover || self.histogram_hover != old_histogram || self.inspection.gap_hover != old_gap,
+            gap_distance,
+        )
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
-        self.pan_from(self.viewport, dx, dy);
+        self.pan_from(self.viewport(), dx, dy);
     }
 
     fn pan_from(&mut self, mut viewport: Viewport, dx: f32, dy: f32) {
+        if dy == 0.0 && self.linked_values.active() {
+            // Moving only in time must not turn the temporarily revealed Y axis into a user fit.
+            viewport.origin.y = self.viewport.origin.y;
+            viewport.height = self.viewport.height;
+        }
         let width = f32::from(self.bounds.size.width).max(1.0);
         let height = f32::from(self.bounds.size.height).max(1.0);
         viewport.origin.x = shift_view(
@@ -775,6 +1357,7 @@ impl ChartView {
             },
         );
         if self.viewport != viewport {
+            self.linked_values.cancel_settle();
             self.set_viewport(viewport, true);
             self.report.pan_events += 1;
         }
@@ -812,7 +1395,9 @@ impl ChartView {
         }
         self.drag_end();
         let factor = factor.clamp(0.1, 10.0);
-        self.clear_hover();
+        if !self.inspection.mode.is_locked() {
+            self.clear_hover();
+        }
         if self.trajectory {
             axes = [true, true];
         } else if shift_key != control {
@@ -821,20 +1406,27 @@ impl ChartView {
             // A time zoom never silently switches to a different physical quantity.
             axes = [true, false];
         }
-        let mut width = self.viewport.width;
-        let mut height = self.viewport.height;
+        let base = if axes[1] { self.viewport() } else { self.viewport };
+        let mut width = base.width;
+        let mut height = base.height;
         if axes[0] {
-            width = (width * factor).clamp(0.0001, 1e15);
+            let min_width = if self.result.request.kind == clicksync_chart::gpu::PlotKind::Histogram {
+                self.result.datasets.iter().find_map(|d| d.histogram_layout)
+                    .map_or(0.0001, |layout| layout.width.min(0.0001))
+            } else {
+                0.0001
+            };
+            width = (width * factor).clamp(min_width, 1e15);
         }
         if axes[1] {
             height = (height * factor).clamp(0.0001, 1e15);
         }
         if self.trajectory {
-            let ratio = (width / self.viewport.width).max(height / self.viewport.height);
-            width = self.viewport.width * ratio;
-            height = self.viewport.height * ratio;
+            let ratio = (width / base.width).max(height / base.height);
+            width = base.width * ratio;
+            height = base.height * ratio;
         }
-        if width == self.viewport.width && height == self.viewport.height {
+        if width == base.width && height == base.height {
             return;
         }
         let x = (f64::from(f32::from(position.x - self.bounds.left()))
@@ -846,15 +1438,21 @@ impl ChartView {
         if !self.trajectory {
             y = 1.0 - y;
         }
-        self.viewport.origin.x =
-            shift_view(self.viewport.origin.x, (self.viewport.width - width) * x);
-        self.viewport.origin.y =
-            shift_view(self.viewport.origin.y, (self.viewport.height - height) * y);
+        self.time_context |= self.is_time_plot() && width != self.viewport.width;
+        self.focus_empty = false;
+        if axes[1] {
+            self.linked_values.clear();
+        } else {
+            self.linked_values.cancel_settle();
+        }
+        self.viewport.origin.x = shift_view(base.origin.x, (base.width - width) * x);
+        self.viewport.origin.y = shift_view(base.origin.y, (base.height - height) * y);
         self.viewport.width = width;
         self.viewport.height = height;
         self.trajectory_base = None;
         self.viewport_revision += 1;
         self.fixed = true;
+        self.view_preset = None;
         self.report.zoom_events += 1;
     }
 
@@ -891,12 +1489,15 @@ impl ChartView {
             )[1];
             let label_width = self
                 .axes
-                .gutter(unit, self.viewport, f32::from(outer.size.height));
+                .gutter(unit, self.viewport(), f32::from(outer.size.height));
             // Streaming tick labels must not shrink/grow the render target on
             // alternate frames. Reserve the widest label seen for these axes.
-            self.axis_gutter = self.axis_gutter.max(label_width.clamp(48.0, 156.0));
+            let gutter = self.axis_gutter.max(label_width.clamp(48.0, 156.0));
+            if !self.linked_values.active() {
+                self.axis_gutter = gutter;
+            }
             (
-                self.axis_gutter,
+                gutter,
                 10.0,
                 if self.result.request.kind == clicksync_chart::gpu::PlotKind::Histogram {
                     44.0
@@ -915,6 +1516,12 @@ impl ChartView {
                 (outer.size.height - px(top + bottom)).max(px(1.0)),
             ),
         };
+        if self.workspace_style {
+            // Match the native texture's physical extent and avoid resampling a
+            // settled layer at fractional device pixels. Hit testing and axes
+            // use these same bounds; interactive viewport transforms stay smooth.
+            self.bounds = pixel_aligned_plot(self.bounds, window.scale_factor());
+        }
         self.report.logical_bounds = [
             f32::from(self.bounds.origin.x),
             f32::from(self.bounds.origin.y),
@@ -927,12 +1534,16 @@ impl ChartView {
                 / f32::from(self.bounds.size.height).max(1.0) as f64;
             self.fit_trajectory_aspect(aspect);
         }
+        if self.resize_preview {
+            return;
+        }
         let scale = window.scale_factor();
         let width = (f32::from(self.bounds.size.width) * scale).round() as u32;
         let height = (f32::from(self.bounds.size.height) * scale).round() as u32;
         let (desired_result, desired_viewport, desired_revision) =
-            target.unwrap_or_else(|| (self.result.clone(), self.viewport, self.viewport_revision));
+            target.unwrap_or_else(|| (self.result.clone(), self.viewport(), self.viewport_revision));
         let answer = window.with_windows_graphics(|graphics| {
+            self.surface_target = Some((width, height, graphics.device_epoch));
             if self
                 .renderer
                 .as_ref()
@@ -944,11 +1555,14 @@ impl ChartView {
                 self.displayed = None;
                 self.pending_presentation = None;
                 self.generation = None;
-                self.renderer = Some(Renderer::new(
-                    graphics.device.clone(),
-                    graphics.device_epoch,
-                    self.limits.clone(),
-                )?);
+                self.generation_display = None;
+                self.generation_started = None;
+                self.renderer = Some(if let Some(budget) = &self.layer_budget {
+                    Renderer::with_layer_budget(graphics.device.clone(), graphics.device_epoch,
+                        self.limits.clone(), budget.clone())?
+                } else {
+                    Renderer::new(graphics.device.clone(), graphics.device_epoch, self.limits.clone())?
+                });
             }
             let renderer = self.renderer.as_mut().unwrap();
             let capacity_key = (width, height, graphics.device_epoch);
@@ -961,13 +1575,19 @@ impl ChartView {
             spec.y_down = self.trajectory;
             spec.request_id = desired_revision;
             spec.radius = if self.workspace_style {
-                if self.trajectory { 1.5 } else { 1.15 }
+                if self.trajectory { 1.5 } else { 1.35 }
             } else {
                 2.0
             } * scale;
             spec.line_width = if self.workspace_style { 1.0 } else { 1.5 } * scale;
             if self.workspace_style {
-                spec.color = plot_color(self.dark, self.dataset, self.trajectory);
+                spec.color = plot_color(self.dark, self.dataset, desired_result.request.kind);
+                let auxiliary = crate::ui::design::Palette::for_theme(self.dark).chart_line;
+                spec.auxiliary_color = [
+                    (auxiliary >> 16) as f32 / 255.0,
+                    ((auxiliary >> 8) & 255) as f32 / 255.0,
+                    (auxiliary & 255) as f32 / 255.0,
+                ];
                 spec.style_version = 1;
             } else if self.overlay {
                 spec.color = [0.9, 0.3, 0.15, 0.85];
@@ -978,7 +1598,44 @@ impl ChartView {
             }) {
                 self.pending_presentation = None;
             }
+            let records = desired_result.datasets[self.dataset].scene.state.processed_end;
+            if records > 100_000 {
+                if self.generation_started.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(32)) {
+                    self.slow_observations = self.slow_observations.saturating_add(1);
+                }
+                self.last_visible_primitives = self.last_visible_primitives.max(
+                    renderer.drawn_instances().saturating_sub(self.generation_draw_start));
+            }
+            // Primitive pressure is measured against viewport width. Spatial
+            // reduction itself still merges only occupied native-pixel cells;
+            // a thin dense trajectory must not be treated as a sparse full area.
+            let pixels = u64::from(width);
+            let use_display = crate::chart::lod::needed(records, self.last_visible_primitives, pixels, self.slow_observations)
+                && desired_result.request.kind != clicksync_chart::gpu::PlotKind::Histogram;
+            if use_display && self.display_handle.is_none() {
+                self.display_handle = self.display_service.as_ref().and_then(|s| s.handle());
+            }
+            let display = if use_display {
+                self.display_handle.as_ref().and_then(|h| h.choose(
+                    &desired_result.datasets[self.dataset].scene, self.trajectory, &spec))
+            } else {
+                if let Some(handle) = &self.display_handle { handle.cancel(); }
+                None
+            };
+            let obsolete_display = self.generation_display.is_some() && self.generation.as_ref()
+                .is_some_and(|(result, old, _)| !Arc::ptr_eq(&result.datasets[self.dataset].scene,
+                    &desired_result.datasets[self.dataset].scene) || old.viewport != spec.viewport
+                    || !same_surface(old,&spec));
+            if obsolete_display || (display.is_some() && self.generation.is_some() && self.generation_display.is_none()) {
+                renderer.retire_generation(graphics.immediate_context)?;
+                self.generation = None;
+                self.generation_display = None;
+                self.generation_started = None;
+                self.report.discarded_layers += 1;
+            }
             if let Some(layer) = renderer.tick(graphics.immediate_context)? {
+                self.generation_started = None;
+                let generation_display = self.generation_display.take();
                 let (result, _, viewport_revision) = self
                     .generation
                     .take()
@@ -1003,12 +1660,14 @@ impl ChartView {
                     {
                         self.hover = None;
                         self.histogram_hover = None;
+                        self.inspection.card = None;
                     }
                     let presentation = Presentation {
                         surface,
                         layer,
                         result,
                         viewport_revision,
+                        display: generation_display,
                     };
                     if grouped {
                         self.pending_presentation = Some(presentation);
@@ -1025,16 +1684,26 @@ impl ChartView {
                 .or(self.displayed.as_ref())
                 .is_some_and(|p| {
                     p.layer.version.spec == spec
+                        && (desired_result.request.prefix.phase == crate::backend::CapturePhase::Collecting
+                            || (p.result.publication_version() == desired_result.publication_version()
+                                && p.result.request.prefix.phase == desired_result.request.prefix.phase))
+                        && p.display.as_ref().map(|d| d.serial()) == display.as_ref().map(|d| d.serial())
                         // A group must advance data identity together, even for unchanged pixels.
                         && (!grouped || p.result.request.id == desired_result.request.id)
                 });
-            if !renderer.is_generating() && !current {
+            let awaiting_display = use_display && display.is_none()
+                && self.display_handle.as_ref().is_some_and(|h| !h.failed())
+                && self.displayed.as_ref().is_some_and(|p| p.result.eligible_for(&desired_result.request));
+            if !renderer.is_generating() && !current && !awaiting_display {
                 match renderer.begin(
                     graphics.immediate_context,
-                    desired_result.datasets[self.dataset].scene.clone(),
+                    display.as_ref().map_or_else(|| desired_result.datasets[self.dataset].scene.clone(), |d| d.scene.clone()),
                     spec.clone(),
                 ) {
                     Ok(()) => {
+                        self.generation_display = display;
+                        self.generation_started = Some(std::time::Instant::now());
+                        self.generation_draw_start = renderer.drawn_instances();
                         self.generation =
                             Some((desired_result.clone(), spec.clone(), self.viewport_revision));
                         // Submit the next layer in the same frame that publishes the previous one.
@@ -1044,6 +1713,18 @@ impl ChartView {
                     }
                     Err(GpuError::ResourceBusy) => {}
                     Err(GpuError::LayerCapacity) => {
+                        let bytes = width as usize * height as usize * 4;
+                        if bytes.checked_mul(2).is_some_and(|pair| pair <= self.limits.layer_bytes)
+                            && self.displayed.is_some()
+                        {
+                            // Publish a surface-free transition before retrying a
+                            // resize whose old compositor lease occupies the quota.
+                            self.displayed = None;
+                            self.pending_presentation = None;
+                            renderer.release_displayed_layer();
+                            window.request_animation_frame();
+                            return Ok(());
+                        }
                         self.capacity_blocked = Some(capacity_key);
                         self.report.error = Some(
                             if self.english {
@@ -1060,7 +1741,7 @@ impl ChartView {
             }
             self.report.received_sequence = desired_result.request.prefix.received_sequence;
             self.report.resources = Some(renderer.report());
-            if renderer.is_generating() || !current {
+            if renderer.is_generating() || (!current && !awaiting_display) {
                 window.request_animation_frame();
             }
             Ok(())
@@ -1094,6 +1775,10 @@ impl ChartView {
         );
         if !self.overlay {
             let dataset = &presentation.result.datasets[self.dataset];
+            let (bins, tails) = presentation.result.histogram_axis();
+            let time_series_interval = presentation.result.request.kind != clicksync_chart::gpu::PlotKind::Histogram
+                && matches!(presentation.result.request.parameters.metric,
+                    clicksync_chart::Metric::Interval | clicksync_chart::Metric::IntervalTrend);
             self.axes.paint(
                 axes::Spec {
                     viewport,
@@ -1101,11 +1786,8 @@ impl ChartView {
                     outer_right: px(self.report.outer_bounds[0] + self.report.outer_bounds[2]),
                     units,
                     kind: presentation.result.request.kind,
-                    interval_ms: matches!(
-                        presentation.result.request.parameters.metric,
-                        clicksync_chart::Metric::Interval | clicksync_chart::Metric::IntervalTrend
-                    )
-                    .then(|| {
+                    tails,
+                    interval_ms: time_series_interval.then(|| {
                         dataset
                             .value_band_for(presentation.result.request.view)
                             .map(|band| band.origin.value() + band.quantiles[1])
@@ -1117,12 +1799,14 @@ impl ChartView {
                     dark: self.dark,
                     scale_factor: window.scale_factor(),
                 },
-                &dataset.histogram,
+                bins,
                 window,
                 cx,
             );
         }
-        if let Some(gaps) = &presentation.result.datasets[self.dataset].gaps {
+        if presentation.result.request.kind != clicksync_chart::gpu::PlotKind::Trajectory
+            && let Some(gaps) = &presentation.result.datasets[self.dataset].gaps
+        {
             let origin = viewport.origin.x.value();
             gaps.for_each_visible(origin, origin + viewport.width, |[start, end]| {
                 let left = (start - origin) / viewport.width;
@@ -1190,21 +1874,8 @@ impl ChartView {
                 .rev()
                 .flat_map(|block| block.samples.iter().rev())
                 .next();
-            let project = |sample: &clicksync_chart::Sample| {
-                point(
-                    plot.origin.x
-                        + plot.size.width
-                            * (sample.point.x.relative_to(viewport.origin.x) / viewport.width)
-                                as f32,
-                    plot.origin.y
-                        + plot.size.height
-                            * spec.y_fraction(
-                                sample.point.y.relative_to(viewport.origin.y) / viewport.height,
-                            ) as f32,
-                )
-            };
             if let Some(last) = last {
-                let position = project(last);
+                let position = plot_position(last.point, plot, viewport, spec);
                 window.with_content_mask(Some(gpui::ContentMask { bounds: plot }), |window| {
                     window.paint_quad(gpui::fill(
                         Bounds {
@@ -1220,21 +1891,12 @@ impl ChartView {
                 });
             }
         }
-        if let Some((request, points)) = &self.linked
+        if let Some((request, points, source_index)) = &self.linked
             && *request == presentation.result.request.id
         {
             window.with_content_mask(Some(gpui::ContentMask { bounds: plot }), |window| {
                 for value in points {
-                    let position = point(
-                        plot.origin.x
-                            + plot.size.width
-                                * (value.x.relative_to(viewport.origin.x) / viewport.width) as f32,
-                        plot.origin.y
-                            + plot.size.height
-                                * spec.y_fraction(
-                                    value.y.relative_to(viewport.origin.y) / viewport.height,
-                                ) as f32,
-                    );
+                    let position = plot_position(*value, plot, viewport, spec);
                     if !self.trajectory {
                         window.paint_quad(fill(
                             Bounds {
@@ -1244,10 +1906,16 @@ impl ChartView {
                             gpui::rgba(if self.dark { 0xffffff55 } else { 0x22222255 }),
                         ));
                     }
+                    // The foreground overlay draws the active endpoint above all surfaces.
+                    if (self.has_inspection() && self.hover.is_some_and(|(_, p)| p == *value))
+                        || (self.trajectory && source_index.is_some())
+                    {
+                        continue;
+                    }
                     window.paint_quad(fill(
                         Bounds {
-                            origin: position - point(px(4.0), px(4.0)),
-                            size: size(px(8.0), px(8.0)),
+                            origin: position - point(px(LINKED_POINT_RADIUS), px(LINKED_POINT_RADIUS)),
+                            size: size(px(2.0 * LINKED_POINT_RADIUS), px(2.0 * LINKED_POINT_RADIUS)),
                         },
                         rgb(if self.dark { 0xffffff } else { 0x111111 }),
                     ));
@@ -1256,7 +1924,8 @@ impl ChartView {
         }
     }
 
-    /// Read only the displayed hit; the workspace owns its fixed readout location.
+    /// Dataset and report diagnostics for the native pointer probe.
+    #[cfg(feature = "ui-restoration-probe")]
     pub(crate) fn hover_readout(&self) -> Vec<(&'static str, String)> {
         let Some(presentation) = &self.displayed else {
             return Vec::new();
@@ -1276,6 +1945,7 @@ impl ChartView {
             ));
         }
         if let Some(bin) = self.histogram_hover {
+            let (bins, tails) = presentation.result.histogram_axis();
             rows.push((
                 if self.english {
                     "Value"
@@ -1284,10 +1954,11 @@ impl ChartView {
                 },
                 format!(
                     "{} {}",
-                    units[0].histogram_range(
+                    units[0].histogram_range_with_tails(
                         presentation.result.request.parameters.metric,
                         bin,
-                        presentation.result.datasets[self.dataset].histogram.last() == Some(&bin)
+                        presentation.result.datasets[self.dataset].histogram.last() == Some(&bin),
+                        tails.at(bins, bin),
                     ),
                     units[0].symbol()
                 ),
@@ -1338,6 +2009,24 @@ impl ChartView {
     }
 }
 
+fn plot_position(
+    value: clicksync_chart::Point,
+    plot: Bounds<Pixels>,
+    viewport: Viewport,
+    spec: &RenderSpec,
+) -> Point<Pixels> {
+    point(
+        plot_x(value.x, plot, viewport),
+        plot.origin.y
+            + plot.size.height
+                * spec.y_fraction(value.y.relative_to(viewport.origin.y) / viewport.height) as f32,
+    )
+}
+
+fn plot_x(value: clicksync_chart::Coordinate, plot: Bounds<Pixels>, viewport: Viewport) -> Pixels {
+    plot.origin.x + plot.size.width * (value.relative_to(viewport.origin.x) / viewport.width) as f32
+}
+
 pub(crate) fn workspace_plot_bounds(outer: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds {
         origin: outer.origin + point(px(48.0), px(10.0)),
@@ -1349,6 +2038,12 @@ pub(crate) fn workspace_plot_bounds(outer: Bounds<Pixels>) -> Bounds<Pixels> {
 }
 
 fn equal_scale(mut view: Viewport, aspect: f64) -> Viewport {
+    // A fitted viewport satisfies one of these exact construction relations.
+    // Reversing multiplication with division can differ by one ULP; applying
+    // both maxima again would slowly enlarge a restored, already fitted view.
+    if view.width == view.height * aspect || view.height == view.width / aspect {
+        return view;
+    }
     let width = view.width.max(view.height * aspect);
     let height = view.height.max(view.width / aspect);
     view.origin.x = shift(view.origin.x, -(width - view.width) / 2.0);
@@ -1356,6 +2051,17 @@ fn equal_scale(mut view: Viewport, aspect: f64) -> Viewport {
     view.width = width;
     view.height = height;
     view
+}
+
+fn pixel_aligned_plot(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let aligned = |value: Pixels| px((f32::from(value) * scale).round() / scale);
+    Bounds {
+        origin: point(aligned(bounds.origin.x), aligned(bounds.origin.y)),
+        size: size(
+            aligned(bounds.size.width).max(px(1.0 / scale)),
+            aligned(bounds.size.height).max(px(1.0 / scale)),
+        ),
+    }
 }
 
 fn same_surface(a: &RenderSpec, b: &RenderSpec) -> bool {
@@ -1366,6 +2072,7 @@ fn same_surface(a: &RenderSpec, b: &RenderSpec) -> bool {
         && a.radius == b.radius
         && a.line_width == b.line_width
         && a.color == b.color
+        && a.auxiliary_color == b.auxiliary_color
         && a.clip == b.clip
         && a.style_version == b.style_version
 }
@@ -1499,13 +2206,26 @@ pub(crate) fn dataset_color(dark: bool, side: usize) -> u32 {
     }
 }
 
-pub(crate) fn plot_color(dark: bool, side: usize, trajectory: bool) -> [f32; 4] {
+fn plot_color(dark: bool, side: usize, kind: clicksync_chart::gpu::PlotKind) -> [f32; 4] {
+    use clicksync_chart::gpu::PlotKind;
     let color = dataset_color(dark, side);
+    let light_histogram = !dark && kind == PlotKind::Histogram;
+    // Coral and mint need a darker tint to resolve small bars on the light tail bands.
+    let strength = if light_histogram && matches!(side, 1 | 2) {
+        0.76
+    } else {
+        1.0
+    };
+    let opacity = match kind {
+        PlotKind::Histogram if light_histogram => 0.94,
+        PlotKind::Trajectory => 0.72,
+        _ => 0.66,
+    };
     [
-        (color >> 16) as f32 / 255.0,
-        ((color >> 8) & 255) as f32 / 255.0,
-        (color & 255) as f32 / 255.0,
-        if trajectory { 0.72 } else { 0.66 },
+        (color >> 16) as f32 / 255.0 * strength,
+        ((color >> 8) & 255) as f32 / 255.0 * strength,
+        (color & 255) as f32 / 255.0 * strength,
+        opacity,
     ]
 }
 

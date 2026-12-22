@@ -172,11 +172,18 @@ fn raw_estimates(
             while right_cursor + 1 < range.end && time(right_cursor + 1) - time(i) <= half {
                 right_cursor += 1;
             }
-        } else {
+        } else if i == from {
             left_cursor = lower_bound(range.clone(), |j| time(i) - time(j) > half);
             right_cursor = lower_bound(range.clone(), |j| time(j) - time(i) <= half)
                 .saturating_sub(1)
                 .max(range.start);
+        } else {
+            while left_cursor < range.end && time(i) - time(left_cursor) > half {
+                left_cursor += 1;
+            }
+            while right_cursor + 1 < range.end && time(right_cursor + 1) - time(i) <= half {
+                right_cursor += 1;
+            }
         }
         let (left, right) = window::expand(
             time,

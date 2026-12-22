@@ -18,6 +18,7 @@ use windows::Win32::{
 pub(super) const CAPTION_HEIGHT: f32 = 44.0;
 pub(super) const RESIZE_BORDER: f32 = 6.0;
 const SUBCLASS_ID: usize = 0x4353594e;
+mod caption;
 
 pub(super) fn hwnd(window: &Window) -> HWND {
     // CaptureLock already validates the platform handle without retaining a lock.
@@ -36,12 +37,6 @@ unsafe extern "system" fn chrome_proc(
     id: usize,
     reference: usize,
 ) -> LRESULT {
-    if matches!(message, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK) && wparam.0 as u32 == HTCAPTION {
-        // A caption hit is reserved for the OS move/maximize loop. Dispatching
-        // it through GPUI would let track_focus's automatic prevent_default (or
-        // the curtain's mouse listener) swallow the native operation.
-        return unsafe { DefWindowProcW(handle, message, wparam, lparam) };
-    }
     if message == WM_WINDOWPOSCHANGING && reference != 0 {
         let position = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
         if !position.flags.contains(SWP_NOMOVE)
@@ -109,7 +104,7 @@ pub(super) fn install_window_chrome(window: &Window) -> gpui::Result<()> {
     if !unsafe { SetWindowSubclass(hwnd(window), Some(chrome_proc), SUBCLASS_ID, 0) }.as_bool() {
         bail!("could not install the native window chrome");
     }
-    Ok(())
+    caption::install(hwnd(window))
 }
 
 fn align_initial_client_origin(window: &Window, origin: POINT) -> gpui::Result<()> {
@@ -210,6 +205,7 @@ pub(super) struct StartupShell {
     pub runtime: Option<Rc<RefCell<runtime::AppRuntime>>>,
     settings: Settings,
     preference_edits: [bool; 2],
+    startup_files: Option<crate::product_files::FileWorker>,
     pending_page: Option<Page>,
     pub main: Option<WindowHandle<GpuiHost>>,
     outcome: Arc<Mutex<WindowSmokeReport>>,
@@ -224,14 +220,16 @@ pub(super) fn open_startup(
     outcome: Arc<Mutex<WindowSmokeReport>>,
     cx: &mut App,
 ) -> gpui::Result<WindowHandle<StartupShell>> {
-    open_startup_with(bounds, outcome, cx, || runtime::StartupServices::new(true))
+    open_startup_with(bounds, outcome, cx, |settings| {
+        runtime::StartupServices::new_with_settings(true, settings)
+    })
 }
 
 fn open_startup_with(
     bounds: Bounds<gpui::Pixels>,
     outcome: Arc<Mutex<WindowSmokeReport>>,
     cx: &mut App,
-    initialize: impl FnOnce() -> runtime::StartupServices + Send + 'static,
+    initialize: impl FnOnce(Settings) -> runtime::StartupServices + Send + 'static,
 ) -> gpui::Result<WindowHandle<StartupShell>> {
     let opened = cx.open_window(
         WindowOptions {
@@ -249,6 +247,7 @@ fn open_startup_with(
                 runtime: None,
                 settings: Settings::default(),
                 preference_edits: [false; 2],
+                startup_files: None,
                 pending_page: None,
                 main: None,
                 outcome,
@@ -276,22 +275,44 @@ fn open_startup_with(
     opened.update(cx, |_, window, _| {
         configure_startup_chrome(hwnd(window))?;
         install_window_chrome(window)?;
-        window.activate_window();
         Ok::<_, gpui::private::anyhow::Error>(())
     })??;
-    // The carrier is already visible; HID discovery and settings IO never run on its UI thread.
-    let initialize = cx.background_executor().spawn(async move { initialize() });
+    // Load the small preference snapshot off-thread before the carrier is shown,
+    // so its first visible frame never flashes the default theme or language.
+    let background = cx.background_executor();
+    let initialize_background = background.clone();
+    let preload = background.spawn(async move {
+        let settings = Settings::load();
+        let files = crate::product_files::FileWorker::spawn();
+        (settings, files)
+    });
     cx.spawn(async move |cx| {
+        let (settings, startup_files) = preload.await;
+        let service_settings = settings.clone();
+        let initialize = initialize_background.spawn(async move { initialize(service_settings) });
+        if opened
+            .update(cx, move |shell, window, _| {
+                shell.settings = settings;
+                shell.startup_files = Some(startup_files);
+                window.activate_window();
+            })
+            .is_err()
+        {
+            return;
+        }
         let services = initialize.await;
         let _ = opened.update(cx, move |shell, window, cx| {
-            let (runtime, error) = runtime::AppRuntime::from_services(services);
-            let mut settings = runtime.borrow().settings.clone();
-            if shell.preference_edits[0] {
-                settings.english = shell.settings.english;
-            }
-            if shell.preference_edits[1] {
-                settings.dark = shell.settings.dark;
-            }
+            let startup_files = shell
+                .startup_files
+                .take()
+                .expect("startup file worker remains owned until runtime handoff");
+            let (runtime, error) =
+                runtime::AppRuntime::from_services_with_files(services, startup_files);
+            let settings = merge_startup_preferences(
+                runtime.borrow().settings.clone(),
+                &shell.settings,
+                shell.preference_edits,
+            );
             runtime
                 .borrow_mut()
                 .update_settings(settings.clone(), shell.preference_edits.contains(&true));
@@ -331,6 +352,20 @@ fn handoff_wait_expired(
         return false;
     }
     now.saturating_duration_since(*foreground_since.get_or_insert(now)) >= Duration::from_secs(5)
+}
+
+fn merge_startup_preferences(
+    mut settings: Settings,
+    edited: &Settings,
+    preference_edits: [bool; 2],
+) -> Settings {
+    if preference_edits[0] {
+        settings.english = edited.english;
+    }
+    if preference_edits[1] {
+        settings.dark = edited.dark;
+    }
+    settings
 }
 
 impl StartupShell {
@@ -426,11 +461,10 @@ impl StartupShell {
         window
             .spawn(cx, async move |cx| {
                 let transition: gpui::Result<()> = async {
-                    let mut state = (false, true, 0);
                     let mut foreground_since = None;
+                    let mut frame: Option<Rc<runtime::FrameWake>> = None;
                     loop {
-                        Timer::after(Duration::from_millis(if state.1 { 20 } else { 100 })).await;
-                        state = main.update(cx, |host, window, _| {
+                        let state = main.update(cx, |host, window, _| {
                             host.focus.focus(window);
                             (
                                 window.is_window_active(),
@@ -458,6 +492,24 @@ impl StartupShell {
                                 "startup-to-main handoff timed out: active={}, foreground={}, presentations={}",
                                 state.0, state.1, state.2
                             ));
+                        }
+                        if state.1 || frame.is_none() {
+                            // Observe a submitted frame at the next display callback instead
+                            // of adding an unconditional 20 ms handoff polling delay. Keep
+                            // one waiter across fallback timeouts, including minimization.
+                            // The first activation is asynchronous: do not impose the
+                            // background wait before the new window's first display tick.
+                            let wake = main.update(cx, |_, window, _| {
+                                let wake = frame
+                                    .get_or_insert_with(|| runtime::FrameWake::next(window));
+                                if wake.is_ready() {
+                                    *wake = runtime::FrameWake::next(window);
+                                }
+                                wake.clone()
+                            })?;
+                            wake.wait().await;
+                        } else {
+                            Timer::after(Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -501,8 +553,10 @@ impl StartupShell {
                 cx.open_url("https://github.com/Nuitfanee/ClickSyncMouseTester")
             }
             navigation::Action::Hover(index, hovered) => self.menu.entry_hover(index, hovered),
-            navigation::Action::Press(Some(page)) => self.handoff(page, window, cx),
-            navigation::Action::Press(None) => self.menu.pressed = None,
+            // Press is feedback, not a committed navigation. Constructing the
+            // main HWND here stalls the input dispatch and also selects a page
+            // when the user releases outside the row to cancel the click.
+            navigation::Action::Press(page) => self.menu.pressed = page,
             navigation::Action::HeaderHover(index, hovered) => {
                 self.menu.header_hover(index, hovered)
             }
@@ -512,6 +566,56 @@ impl StartupShell {
         cx.notify();
     }
 }
+
+impl Drop for StartupShell {
+    fn drop(&mut self) {
+        if self.runtime.is_some() || !self.preference_edits.contains(&true) {
+            return;
+        }
+        if let Some(mut files) = self.startup_files.take()
+            && let Err(error) = files.finish(Some(self.settings.clone()))
+        {
+            outcome_error(&self.outcome, error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_preferences_tests {
+    use super::*;
+    use crate::product::performance_layout::{ChartLayoutMode, PerformanceLayout, PlotSpec};
+
+    #[test]
+    fn theme_edit_merges_into_loaded_settings_without_overwriting_other_preferences() {
+        let loaded = Settings {
+            english: false,
+            dark: false,
+            cpi: 1600,
+            monitor_metrics: vec![0, 5, 7],
+            performance_dual: true,
+            performance_layout: PerformanceLayout {
+                mode: ChartLayoutMode::DualStacked,
+                upper: PlotSpec::ordinary(7),
+                lower: PlotSpec::ordinary(5),
+                split_ratio: 0.65,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut edited = loaded.clone();
+        edited.dark = true;
+
+        let merged = merge_startup_preferences(loaded.clone(), &edited, [false, true]);
+
+        assert!(merged.dark, "the explicit theme edit must be retained");
+        assert_eq!(merged.english, loaded.english);
+        assert_eq!(merged.cpi, loaded.cpi);
+        assert_eq!(merged.monitor_metrics, loaded.monitor_metrics);
+        assert_eq!(merged.performance_dual, loaded.performance_dual);
+        assert_eq!(merged.performance_layout, loaded.performance_layout);
+    }
+}
+
 impl Render for StartupShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.settings.clone();
@@ -579,6 +683,7 @@ pub(super) fn frame(
     cx: &mut Context<GpuiHost>,
 ) -> Stateful<Div> {
     let palette = design::Palette::for_theme(host.settings.dark);
+    let navigation_toggle_enabled = host.can_navigate();
     let button = |id: &'static str, label: &'static str, width: f32| {
         div()
             .id(id)
@@ -601,6 +706,40 @@ pub(super) fn frame(
             })
             .when(!id.starts_with("window-"), |button| button.child(label))
     };
+    let navigation_toggle = div()
+        .id("navigation-toggle")
+        .w(px(48.0))
+        .h(px(CAPTION_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(navigation_toggle_enabled, |toggle| {
+            toggle
+                .cursor_pointer()
+                .window_control_area(gpui::WindowControlArea::Client)
+                .hover(move |style| style.bg(rgb(palette.hover)))
+                .active(|style| style.opacity(0.65))
+        })
+        .when(!navigation_toggle_enabled, |toggle| toggle.opacity(0.25))
+        .on_click(cx.listener(|host, _, window, cx| {
+            if host.can_navigate() {
+                if host.edit.is_some() {
+                    host.commit_edit(cx);
+                    host.edit = None;
+                }
+                host.open_menu();
+                host.focus.focus(window);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(
+            gpui::svg()
+                .path("icons/menu.svg")
+                .size(px(20.0))
+                .text_color(rgb(palette.accent)),
+        );
     let header = div()
         .id("window-caption")
         .flex()
@@ -609,23 +748,7 @@ pub(super) fn frame(
         .flex_shrink_0()
         .border_b_1()
         .border_color(rgb(palette.hairline))
-        .child(
-            button("navigation-toggle", "☰", 48.0)
-                .bg(rgb(palette.curtain))
-                .text_color(rgb(0xffffff))
-                .opacity(if host.can_navigate() { 1.0 } else { 0.2 })
-                .on_click(cx.listener(|host, _, window, cx| {
-                    if host.can_navigate() {
-                        if host.edit.is_some() {
-                            host.commit_edit(cx);
-                            host.edit = None;
-                        }
-                        host.open_menu();
-                        host.focus.focus(window);
-                    }
-                    cx.notify();
-                })),
-        )
+        .child(navigation_toggle)
         .child(
             div()
                 .flex_1()
@@ -635,8 +758,6 @@ pub(super) fn frame(
                 .gap(px(18.0))
                 .px(px(18.0))
                 .window_control_area(gpui::WindowControlArea::Drag)
-                .child(div().w(px(10.0)).h(px(10.0)).bg(rgb(palette.accent)))
-                .child(host.page.label(host.settings.english))
                 .child(
                     div()
                         .flex()
@@ -652,14 +773,16 @@ pub(super) fn frame(
                         .child(
                             div()
                                 .id("header-github")
-                                .size(px(22.0))
+                                .size(px(28.0))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .rounded(design::radius(design::RADIUS_COMPACT))
                                 .cursor_pointer()
                                 .window_control_area(gpui::WindowControlArea::Client)
-                                .hover(|style| style.opacity(0.7))
+                                .hover(move |style| style.bg(rgb(palette.hover)))
+                                .active(|style| style.opacity(0.78))
                                 .on_click(|_, _, cx| {
                                     cx.open_url(
                                         "https://github.com/Nuitfanee/ClickSyncMouseTester",
@@ -669,7 +792,7 @@ pub(super) fn frame(
                                 .child(
                                     gpui::svg()
                                         .path("brand/github.svg")
-                                        .size(px(16.0))
+                                        .size(px(18.0))
                                         .text_color(rgb(palette.text)),
                                 ),
                         ),

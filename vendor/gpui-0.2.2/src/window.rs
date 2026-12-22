@@ -924,6 +924,7 @@ pub struct Window {
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    focus_visible: bool,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
@@ -1322,6 +1323,7 @@ impl Window {
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            focus_visible: false,
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SubscriberSet::new(),
@@ -1452,6 +1454,12 @@ impl Window {
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+    }
+
+    /// Whether keyboard input should make the focused element's focus-visible style visible.
+    /// Mouse-down hides that style without changing focus or keyboard activation.
+    pub fn is_focus_visible(&self) -> bool {
+        self.focus_visible
     }
 
     /// Move focus to the element associated with the given [`FocusHandle`].
@@ -3722,6 +3730,21 @@ impl Window {
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         self.last_input_timestamp.set(Instant::now());
+        let focus_visible = match &event {
+            PlatformInput::KeyDown(event)
+                if !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform =>
+            {
+                true
+            }
+            PlatformInput::MouseDown(_) => false,
+            _ => self.focus_visible,
+        };
+        if self.focus_visible != focus_visible {
+            self.focus_visible = focus_visible;
+            self.refresh();
+        }
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.

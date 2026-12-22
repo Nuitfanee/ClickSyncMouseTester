@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "clicksync-app"
-version = "0.8.0"
+version = "0.9.1"
 dependencies = [
  "clicksync-capture",
  "clicksync-chart",
